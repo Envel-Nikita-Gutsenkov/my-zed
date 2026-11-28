@@ -4,6 +4,67 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.20
+
+### Agent
+
+- Token usage statistics now attribute rows to the provider **id** instead of
+  its display name. Custom OpenAI-compatible providers that share a name (for
+  example `commandcode` and `opencode`) are now separate rows in the usage page
+  instead of being merged into one. Older rows keep their recorded value and
+  remain readable.
+
+## 1.31.0-my.19
+
+### Agent
+
+- The token usage page shows per-row details on hover: request counts, cache
+  hit percentage and saved tokens, so a large row can be inspected without
+  opening another view.
+
+## 1.31.0-my.18
+
+### Performance
+
+- Startup no longer decompresses every saved chat from every project. Thread
+  maintenance now reads a cached token estimate stored alongside the thread
+  metadata (covered by the listing index) and only opens the message blobs for
+  chats that actually need shrinking. Chats saved by older builds are estimated
+  lazily on their next save.
+
+## 1.31.0-my.17
+
+### Agent
+
+- Token usage statistics now distinguish custom providers, and saved tokens are
+  tracked end to end and shown in the stats page.
+- Per-chat token limits are persisted with the thread metadata.
+- The stats window stays usable when it contains rows recorded before the
+  provider and thread columns existed.
+
+## 1.31.0-my.16
+
+### Agent
+
+- Added a native token usage tab with per-chat, per-project, per-model and
+  per-provider breakdowns and a clear button.
+- The context indicator now uses the auto-compact budget as its denominator and
+  turns red once it is exceeded.
+- Improved token-savings defaults and recorded auxiliary requests (compaction
+  and title generation) so they show up in statistics.
+- Fixed an auto-continue double dispatch and removed per-chunk usage double
+  counting.
+
+## 1.31.0-my.15
+
+### Agent
+
+- Token-savings accounting now reflects the real request payload: tool-call
+  arguments and compaction summaries are counted, so the request budget and
+  reported saved tokens no longer ignore the largest bytes actually sent
+  (write/edit payloads). Reporting uses ~4 bytes per token while truncation
+  budgets stay conservative at 3 bytes per token.
+
 ## 1.31.0-my.14
 
 ### Agent
