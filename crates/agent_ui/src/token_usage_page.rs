@@ -7,7 +7,7 @@ use gpui::{
 };
 use theme::ActiveTheme as _;
 use ui::prelude::*;
-use ui::{Color, Divider, ToggleButtonGroup, ToggleButtonGroupStyle, ToggleButtonSimple};
+use ui::{Color, Divider, ToggleButtonGroup, ToggleButtonGroupStyle, ToggleButtonSimple, Tooltip};
 use util::ResultExt as _;
 use workspace::{
     Workspace,
@@ -466,18 +466,29 @@ impl TokenUsagePage {
         v_flex()
             .w_full()
             .gap_1()
-            .children(self.rows.iter().map(|row| {
+            .children(self.rows.iter().enumerate().map(|(index, row)| {
                 let share = if max == 0 {
                     0.
                 } else {
                     row.total() as f32 / max as f32
                 };
+                let details = format!(
+                    "Input: {}\nOutput: {}\nCache read: {}\nCache write: {}\nSaved by compaction: {}\nRequests: {}",
+                    format_tokens(row.input),
+                    format_tokens(row.output),
+                    format_tokens(row.cache_read),
+                    format_tokens(row.cache_write),
+                    format_tokens(row.saved),
+                    row.requests,
+                );
                 v_flex()
+                    .id(("token-usage-row", index))
                     .w_full()
                     .gap_1()
                     .px_3()
                     .py_2()
                     .rounded_md()
+                    .tooltip(Tooltip::text(details))
                     .hover(|style| style.bg(cx.theme().colors().element_hover))
                     .child(
                         h_flex()
