@@ -626,7 +626,6 @@ impl ThreadsDatabase {
             .map_err(|e| e.context("Failed to create token_usage_events index"))
             .log_err();
 
-
         // Older databases predate the per-thread and per-provider breakdown, so
         // add the columns in place. SQLite has no `ADD COLUMN IF NOT EXISTS`, and
         // the error for a duplicate column is expected.
