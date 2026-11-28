@@ -1095,6 +1095,9 @@ mod tests {
                 position: settings::SidebarDockPosition::Left,
             },
             thinking_display: Default::default(),
+            auto_continue: Default::default(),
+            thread_maintenance: Default::default(),
+            token_savings: Default::default(),
         };
 
         cx.update(|cx| {

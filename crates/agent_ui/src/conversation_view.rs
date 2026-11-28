@@ -8121,6 +8121,8 @@ pub(crate) mod tests {
                             worktree_paths: WorktreePaths::from_folder_paths(&PathList::default()),
                             remote_connection: None,
                             archived: false,
+                            auto_continue: false,
+                            token_limit: None,
                         },
                         cx,
                     );
@@ -8636,6 +8638,8 @@ pub(crate) mod tests {
                         worktree_paths: WorktreePaths::from_folder_paths(&PathList::default()),
                         remote_connection: None,
                         archived: false,
+                        auto_continue: false,
+                        token_limit: None,
                     },
                     cx,
                 );

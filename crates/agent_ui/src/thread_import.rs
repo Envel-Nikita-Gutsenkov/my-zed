@@ -883,6 +883,7 @@ fn collect_importable_threads(
                 remote_connection: remote_connection.clone(),
                 archived: true,
                 auto_continue: false,
+                token_limit: None,
             });
         }
     }

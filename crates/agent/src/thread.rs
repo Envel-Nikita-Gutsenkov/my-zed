@@ -3200,7 +3200,6 @@ impl Thread {
         format!("{}:{}:{}", self.id(), self.prompt_id, request_seq)
     }
 
-
     /// Appends the accounted usage of the current request to the usage stats
     /// database, keyed by the user message and request sequence. This is an
     /// upsert that keeps the maximum observed values, so streaming usage updates
@@ -3253,7 +3252,12 @@ impl Thread {
         }
 
         self.request_seq = self.request_seq.wrapping_add(1);
-        self.record_auxiliary_request_usage_with_id(self.usage_stats_request_id(), model, usage, cx);
+        self.record_auxiliary_request_usage_with_id(
+            self.usage_stats_request_id(),
+            model,
+            usage,
+            cx,
+        );
     }
 
     /// Same as [`Self::record_auxiliary_request_usage`], but for requests whose

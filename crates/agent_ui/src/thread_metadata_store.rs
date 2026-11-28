@@ -149,6 +149,7 @@ fn migrate_thread_metadata(cx: &mut App) -> Task<anyhow::Result<()>> {
                         remote_connection: None,
                         archived: true,
                         auto_continue: false,
+                        token_limit: None,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -367,6 +368,10 @@ pub struct ThreadMetadata {
     pub archived: bool,
     /// Whether Auto mode (auto-continue) is enabled for this thread.
     pub auto_continue: bool,
+    /// Cumulative token budget for this thread. When the combined usage of
+    /// every request in the thread reaches this value, further turns are
+    /// blocked until the budget is changed or removed.
+    pub token_limit: Option<u64>,
 }
 
 impl ThreadMetadata {
@@ -788,6 +793,26 @@ impl ThreadMetadataStore {
         }
         let metadata = ThreadMetadata {
             auto_continue,
+            ..existing.clone()
+        };
+        self.save(metadata, cx);
+    }
+
+    /// Set or clear the cumulative token budget for a single thread.
+    pub fn set_token_limit(
+        &mut self,
+        thread_id: ThreadId,
+        token_limit: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(existing) = self.entry(thread_id) else {
+            return;
+        };
+        if existing.token_limit == token_limit {
+            return;
+        }
+        let metadata = ThreadMetadata {
+            token_limit,
             ..existing.clone()
         };
         self.save(metadata, cx);
@@ -1419,6 +1444,7 @@ impl ThreadMetadataStore {
             remote_connection,
             archived,
             auto_continue: existing_thread.is_some_and(|thread| thread.auto_continue),
+            token_limit: existing_thread.and_then(|thread| thread.token_limit),
         };
 
         self.save(metadata, cx);
@@ -1537,6 +1563,9 @@ impl Domain for ThreadMetadataDb {
         sql!(
             ALTER TABLE sidebar_threads ADD COLUMN auto_continue INTEGER NOT NULL DEFAULT 0;
         ),
+        sql!(
+            ALTER TABLE sidebar_threads ADD COLUMN token_limit INTEGER;
+        ),
     ];
 }
 
@@ -1553,7 +1582,8 @@ impl ThreadMetadataDb {
 
     const LIST_QUERY: &str = "SELECT thread_id, session_id, agent_id, title, updated_at, \
         created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, \
-        main_worktree_paths_order, remote_connection, title_override, delta_clones, auto_continue \
+        main_worktree_paths_order, remote_connection, title_override, delta_clones, auto_continue, \
+        token_limit \
         FROM sidebar_threads \
         ORDER BY updated_at DESC";
 
@@ -1614,10 +1644,11 @@ impl ThreadMetadataDb {
         let thread_id = row.thread_id;
         let archived = row.archived;
         let auto_continue = row.auto_continue;
+        let token_limit = row.token_limit;
 
         self.write(move |conn| {
-            let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, delta_clones, auto_continue) \
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+            let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, delta_clones, auto_continue, token_limit) \
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
                        ON CONFLICT(thread_id) DO UPDATE SET \
                            session_id = excluded.session_id, \
                            agent_id = excluded.agent_id, \
@@ -1633,7 +1664,8 @@ impl ThreadMetadataDb {
                            remote_connection = excluded.remote_connection, \
                            title_override = excluded.title_override, \
                            delta_clones = excluded.delta_clones, \
-                           auto_continue = excluded.auto_continue";
+                           auto_continue = excluded.auto_continue, \
+                           token_limit = excluded.token_limit";
             let mut stmt = Statement::prepare(conn, sql)?;
             let mut i = stmt.bind(&thread_id, 1)?;
             i = stmt.bind(&session_id, i)?;
@@ -1650,7 +1682,8 @@ impl ThreadMetadataDb {
             i = stmt.bind(&remote_connection, i)?;
             i = stmt.bind(&title_override, i)?;
             i = stmt.bind(&delta_clones, i)?;
-            stmt.bind(&auto_continue, i)?;
+            i = stmt.bind(&auto_continue, i)?;
+            stmt.bind(&token_limit, i)?;
             stmt.exec()
         })
         .await
@@ -1810,6 +1843,7 @@ impl Column for ThreadMetadata {
         let (title_override, next): (Option<String>, i32) = Column::column(statement, next)?;
         let (delta_clones, next): (Option<String>, i32) = Column::column(statement, next)?;
         let (auto_continue, next): (bool, i32) = Column::column(statement, next)?;
+        let (token_limit, next): (Option<i64>, i32) = Column::column(statement, next)?;
 
         let agent_id = agent_id
             .map(|id| AgentId::new(id))
@@ -1864,6 +1898,7 @@ impl Column for ThreadMetadata {
                 remote_connection,
                 archived,
                 auto_continue,
+                token_limit: token_limit.and_then(|limit| u64::try_from(limit).ok()),
             },
             next,
         ))
@@ -1941,6 +1976,8 @@ mod tests {
         ThreadMetadata {
             thread_id: ThreadId::new(),
             archived: false,
+            auto_continue: false,
+            token_limit: None,
             session_id: Some(acp::SessionId::new(session_id)),
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: if title.is_empty() {
@@ -2295,6 +2332,8 @@ mod tests {
             worktree_paths: WorktreePaths::from_folder_paths(&second_paths),
             remote_connection: None,
             archived: false,
+            auto_continue: false,
+            token_limit: None,
         };
 
         cx.update(|cx| {
@@ -2380,6 +2419,8 @@ mod tests {
             worktree_paths: WorktreePaths::from_folder_paths(&project_a_paths),
             remote_connection: None,
             archived: false,
+            auto_continue: false,
+            token_limit: None,
         };
 
         cx.update(|cx| {
@@ -2506,6 +2547,8 @@ mod tests {
             worktree_paths: WorktreePaths::from_folder_paths(&project_paths),
             remote_connection: None,
             archived: false,
+            auto_continue: false,
+            token_limit: None,
         };
 
         cx.update(|cx| {
@@ -3241,6 +3284,8 @@ mod tests {
         let local_linked_thread = ThreadMetadata {
             thread_id: ThreadId::new(),
             archived: false,
+            auto_continue: false,
+            token_limit: None,
             session_id: Some(acp::SessionId::new("local-linked")),
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Local Linked".into()),
@@ -3255,6 +3300,8 @@ mod tests {
         let remote_linked_thread = ThreadMetadata {
             thread_id: ThreadId::new(),
             archived: false,
+            auto_continue: false,
+            token_limit: None,
             session_id: Some(acp::SessionId::new("remote-linked")),
             agent_id: agent::ZED_AGENT_ID.clone(),
             title: Some("Remote Linked".into()),

@@ -433,6 +433,30 @@ impl TokenUsageBucket {
     }
 }
 
+/// Totals billed for one thread over a time range, used to enforce per-thread
+/// token limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsageTotals {
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// Tokens that compaction avoided spending. These are not billed, so they are
+    /// excluded from [`Self::total_tokens`].
+    pub saved_tokens: u64,
+}
+
+impl TokenUsageTotals {
+    /// Prompt plus completion tokens, i.e. everything billed for the range.
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.output_tokens)
+    }
+}
+
 type TokenUsageEventParams = (
     String,
     i64,
@@ -585,19 +609,26 @@ impl ThreadsDatabase {
             .map_err(|e| e.context("Failed to create token_usage_events index"))
             .log_err();
 
+
         // Older databases predate the per-thread and per-provider breakdown, so
         // add the columns in place. SQLite has no `ADD COLUMN IF NOT EXISTS`, and
         // the error for a duplicate column is expected.
         for column in ["thread_id", "provider"] {
-            let statement = format!(
-                "ALTER TABLE token_usage_events ADD COLUMN {} TEXT",
-                column
-            );
+            let statement = format!("ALTER TABLE token_usage_events ADD COLUMN {} TEXT", column);
             connection
                 .exec(&statement)
                 .and_then(|mut alter| alter())
                 .ok();
         }
+
+        // `saved_tokens` is not nullable, so backfilling it onto an existing
+        // table needs a default; the duplicate-column error is expected.
+        connection
+            .exec(
+                "ALTER TABLE token_usage_events ADD COLUMN saved_tokens INTEGER NOT NULL DEFAULT 0",
+            )
+            .and_then(|mut alter| alter())
+            .ok();
 
         const TOKEN_USAGE_RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
         let cutoff = std::time::SystemTime::now()
@@ -1024,15 +1055,8 @@ impl ThreadsDatabase {
                 ORDER BY SUM(input_tokens + cache_read_tokens + cache_write_tokens) DESC"
             );
 
-            let mut select = connection.select_bound::<i64, (
-                Option<String>,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-            )>(&query)?;
+            let mut select = connection
+                .select_bound::<i64, (Option<String>, i64, i64, i64, i64, i64, i64)>(&query)?;
 
             let rows = select(since)?;
 
@@ -1058,6 +1082,56 @@ impl ThreadsDatabase {
                     },
                 )
                 .collect())
+        })
+    }
+
+    /// Sums every usage event recorded for a single thread on or after `since`.
+    ///
+    /// Used to enforce per-conversation token limits, so the totals must cover
+    /// the whole period and not just the largest request.
+    pub fn token_usage_for_thread(
+        &self,
+        since: i64,
+        thread_id: String,
+    ) -> Task<Result<TokenUsageTotals>> {
+        let connection = self.connection.clone();
+
+        self.executor.spawn(async move {
+            let connection = connection.lock();
+
+            let mut select = connection
+                .select_bound::<(i64, String), (i64, i64, i64, i64, i64, i64)>(
+                    "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_write_tokens), 0),
+                    COALESCE(SUM(saved_tokens), 0)
+                FROM token_usage_events
+                WHERE created_at >= ?1 AND thread_id = ?2",
+                )?;
+
+            let (
+                requests,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                saved_tokens,
+            ) = select((since, thread_id.to_string()))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("aggregate query returned no rows"))?;
+
+            Ok(TokenUsageTotals {
+                requests: requests.max(0) as u64,
+                input_tokens: input_tokens.max(0) as u64,
+                output_tokens: output_tokens.max(0) as u64,
+                cache_read_tokens: cache_read_tokens.max(0) as u64,
+                cache_write_tokens: cache_write_tokens.max(0) as u64,
+                saved_tokens: saved_tokens.max(0) as u64,
+            })
         })
     }
 
@@ -1169,6 +1243,19 @@ pub fn token_usage_breakdown(
     cx.background_spawn(async move {
         let database = database.await.map_err(|error| anyhow::anyhow!("{error}"))?;
         database.token_usage_breakdown(since, group_by).await
+    })
+}
+
+/// Returns usage for a single thread since `since` (unix seconds).
+pub fn token_usage_for_thread(
+    cx: &mut App,
+    since: i64,
+    thread_id: String,
+) -> Task<Result<TokenUsageTotals>> {
+    let database = ThreadsDatabase::connect(cx);
+    cx.background_spawn(async move {
+        let database = database.await.map_err(|error| anyhow::anyhow!("{error}"))?;
+        database.token_usage_for_thread(since, thread_id).await
     })
 }
 
@@ -1937,10 +2024,7 @@ mod tests {
         let mut growing = usage_event("t1:p1:1");
         growing.input_tokens = 12;
         growing.output_tokens = 7;
-        database
-            .record_token_usage_event(growing)
-            .await
-            .unwrap();
+        database.record_token_usage_event(growing).await.unwrap();
 
         let rows = database
             .token_usage_breakdown(0, TokenUsageGroupBy::Thread)
@@ -1965,10 +2049,7 @@ mod tests {
             .record_token_usage_event(usage_event("t1:p1:1"))
             .await
             .unwrap();
-        database
-            .record_token_usage_event(second)
-            .await
-            .unwrap();
+        database.record_token_usage_event(second).await.unwrap();
 
         let by_model = database
             .token_usage_breakdown(0, TokenUsageGroupBy::Model)

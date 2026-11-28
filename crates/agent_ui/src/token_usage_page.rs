@@ -149,7 +149,10 @@ impl Totals {
     }
 
     fn cache_hit_percent(&self) -> u64 {
-        let prompt = self.input.saturating_add(self.cache_read).saturating_add(self.cache_write);
+        let prompt = self
+            .input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write);
         if prompt == 0 {
             0
         } else {
@@ -178,7 +181,10 @@ impl DisplayRow {
     }
 
     fn cache_hit_percent(&self) -> u64 {
-        let prompt = self.input.saturating_add(self.cache_read).saturating_add(self.cache_write);
+        let prompt = self
+            .input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write);
         if prompt == 0 {
             0
         } else {
@@ -190,7 +196,13 @@ impl DisplayRow {
 impl From<&TokenUsageBreakdownRow> for DisplayRow {
     fn from(row: &TokenUsageBreakdownRow) -> Self {
         Self {
-            label: row.key.clone().unwrap_or_default().into(),
+            // Rows recorded before the provider/thread columns existed have no
+            // key; show them explicitly instead of rendering a blank label.
+            label: row
+                .key
+                .clone()
+                .unwrap_or_else(|| "(unknown)".to_string())
+                .into(),
             requests: row.requests,
             input: row.input_tokens,
             output: row.output_tokens,
@@ -267,7 +279,10 @@ impl TokenUsagePage {
                 Vec::new()
             });
 
-            let mut rows = breakdown_rows.iter().map(DisplayRow::from).collect::<Vec<_>>();
+            let mut rows = breakdown_rows
+                .iter()
+                .map(DisplayRow::from)
+                .collect::<Vec<_>>();
 
             if matches!(breakdown, BreakdownKind::Projects | BreakdownKind::Chats) {
                 let metadata = titles_task.await.unwrap_or_else(|error| {
@@ -378,7 +393,11 @@ impl TokenUsagePage {
                 h_flex()
                     .w_full()
                     .justify_between()
-                    .child(Label::new("Timeline").size(LabelSize::Small).color(Color::Muted))
+                    .child(
+                        Label::new("Timeline")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
                     .child(
                         Label::new(format!("{} buckets", self.buckets.len()))
                             .size(LabelSize::Small)
@@ -420,11 +439,7 @@ impl TokenUsagePage {
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     )
-                    .child(
-                        Label::new("now")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
+                    .child(Label::new("now").size(LabelSize::Small).color(Color::Muted)),
             )
     }
 
@@ -487,11 +502,17 @@ impl TokenUsagePage {
                                             .color(Color::Muted),
                                     )
                                     .child(
-                                        Label::new(format!("{} cache", format_percent(row.cache_hit_percent())))
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
+                                        Label::new(format!(
+                                            "{} cache",
+                                            format_percent(row.cache_hit_percent())
+                                        ))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
                                     )
-                                    .child(Label::new(format_tokens(row.total())).size(LabelSize::Small)),
+                                    .child(
+                                        Label::new(format_tokens(row.total()))
+                                            .size(LabelSize::Small),
+                                    ),
                             ),
                     )
                     .child(
@@ -643,19 +664,55 @@ impl Render for TokenUsagePage {
     }
 }
 
+/// Label used for requests whose project cannot be determined: rows recorded
+/// before the thread id was stored, or threads whose metadata has since been
+/// deleted. Keeping them in a single bucket means the per-project totals still
+/// add up to the overall totals instead of silently shrinking.
+const UNKNOWN_PROJECT_LABEL: &str = "(unknown project)";
+
+fn push_breakdown(
+    rows: &mut Vec<DisplayRow>,
+    label: SharedString,
+    breakdown: &TokenUsageBreakdownRow,
+) {
+    match rows.iter_mut().find(|row| row.label == label) {
+        Some(row) => {
+            row.requests = row.requests.saturating_add(breakdown.requests);
+            row.input = row.input.saturating_add(breakdown.input_tokens);
+            row.output = row.output.saturating_add(breakdown.output_tokens);
+            row.cache_read = row.cache_read.saturating_add(breakdown.cache_read_tokens);
+            row.cache_write = row.cache_write.saturating_add(breakdown.cache_write_tokens);
+            row.saved = row.saved.saturating_add(breakdown.saved_tokens);
+        }
+        None => rows.push(DisplayRow {
+            label,
+            requests: breakdown.requests,
+            input: breakdown.input_tokens,
+            output: breakdown.output_tokens,
+            cache_read: breakdown.cache_read_tokens,
+            cache_write: breakdown.cache_write_tokens,
+            saved: breakdown.saved_tokens,
+        }),
+    }
+}
+
 fn project_rows(
     breakdown_rows: &[TokenUsageBreakdownRow],
     metadata: &[agent::DbThreadMetadata],
 ) -> Vec<DisplayRow> {
     let mut rows: Vec<DisplayRow> = Vec::new();
     for breakdown in breakdown_rows {
-        let Some(key) = breakdown.key.as_deref() else {
-            continue;
-        };
-        let Some(metadata) = metadata
-            .iter()
-            .find(|metadata| metadata.id.0.as_ref() == key)
-        else {
+        let metadata = breakdown.key.as_deref().and_then(|key| {
+            metadata
+                .iter()
+                .find(|metadata| metadata.id.0.as_ref() == key)
+        });
+        let Some(metadata) = metadata else {
+            push_breakdown(
+                &mut rows,
+                SharedString::from(UNKNOWN_PROJECT_LABEL),
+                breakdown,
+            );
             continue;
         };
         let folders = metadata.folder_paths.ordered_paths();
@@ -664,26 +721,7 @@ fn project_rows(
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| folder.display().to_string());
-            let label: SharedString = label.into();
-            match rows.iter_mut().find(|row| row.label == label) {
-                Some(row) => {
-                    row.requests = row.requests.saturating_add(breakdown.requests);
-                    row.input = row.input.saturating_add(breakdown.input_tokens);
-                    row.output = row.output.saturating_add(breakdown.output_tokens);
-                    row.cache_read = row.cache_read.saturating_add(breakdown.cache_read_tokens);
-                    row.cache_write = row.cache_write.saturating_add(breakdown.cache_write_tokens);
-                    row.saved = row.saved.saturating_add(breakdown.saved_tokens);
-                }
-                None => rows.push(DisplayRow {
-                    label,
-                    requests: breakdown.requests,
-                    input: breakdown.input_tokens,
-                    output: breakdown.output_tokens,
-                    cache_read: breakdown.cache_read_tokens,
-                    cache_write: breakdown.cache_write_tokens,
-                    saved: breakdown.saved_tokens,
-                }),
-            }
+            push_breakdown(&mut rows, label.into(), breakdown);
         }
     }
     rows
