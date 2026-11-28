@@ -3227,7 +3227,9 @@ impl Thread {
             cache_write_tokens: usage.cache_creation_input_tokens,
             saved_tokens: self.last_request_saved_tokens.get(),
             model: Some(model.id().0.to_string()),
-            provider: Some(model.provider_name().0.to_string()),
+            // Providers are attributed by id, not display name: several custom
+            // OpenAI-compatible providers can share the same display name.
+            provider: Some(model.provider_id().0.to_string()),
             thread_id: Some(self.id.to_string()),
         };
         crate::db::record_token_usage(cx, event).detach_and_log_err(cx);
@@ -3286,7 +3288,7 @@ impl Thread {
             cache_write_tokens: usage.cache_creation_input_tokens,
             saved_tokens: 0,
             model: Some(model.id().0.to_string()),
-            provider: Some(model.provider_name().0.to_string()),
+            provider: Some(model.provider_id().0.to_string()),
             thread_id: Some(self.id.to_string()),
         };
         crate::db::record_token_usage(cx, event).detach_and_log_err(cx);
