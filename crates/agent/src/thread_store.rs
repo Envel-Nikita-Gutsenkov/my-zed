@@ -241,7 +241,21 @@ impl ThreadStore {
         }
 
         if settings.shrink_threads_over_tokens > 0 {
+            // Loading a thread decompresses its whole blob, so only touch threads
+            // the index already flags as oversized, and cap how many we load per
+            // run to keep startup cheap. `estimated_tokens == 0` means the value
+            // was never computed (legacy rows); they get it on their next save.
+            let mut remaining_loads = MAX_SHRINK_LOADS_PER_RUN;
             for thread in &threads {
+                if remaining_loads == 0 {
+                    break;
+                }
+                if thread.estimated_tokens == 0
+                    || thread.estimated_tokens <= settings.shrink_threads_over_tokens
+                {
+                    continue;
+                }
+                remaining_loads -= 1;
                 let Some(stored) = database.load_thread(thread.id.clone()).await? else {
                     continue;
                 };
@@ -289,6 +303,10 @@ impl ThreadStore {
         self.threads.iter().map(|t| t.id.clone())
     }
 }
+
+/// Upper bound on full thread loads per maintenance run (each load decompresses
+/// the entire thread blob).
+const MAX_SHRINK_LOADS_PER_RUN: usize = 8;
 
 fn stored_message_tokens(message: &crate::Message) -> u64 {
     (message.to_markdown().len() as u64).div_ceil(STORED_THREAD_BYTES_PER_TOKEN)

@@ -13,13 +13,14 @@ Reply to the user in Russian.
 # Plan
 
 ## Previous tasks (finish first)
-- [ ] `crates/agent/src/db.rs`: verify/complete uncommitted `saved_tokens` change; ensure it is written by `record_token_usage`, read by `TokenUsageBreakdownRow`/totals, and shown in the UI.
-- [ ] Fix stats provider/project attribution: custom providers (`commandcode`, `opencode`, ...) likely collapse to one `LanguageModelProviderName`. Store provider **id** (and/or name) so stats distinguish them.
+- [x] `saved_tokens` written by `record_token_usage`, read by breakdown/totals, shown in UI.
+- [x] Stats provider attribution: `TokenUsageEvent.provider` now stores provider **id** (`provider_id().0`) so custom providers (`commandcode`, `opencode`, ...) are distinguishable; UI falls back to raw id.
 - [ ] Handle 6598 legacy rows with empty `provider`/`thread_id` (group as "(unknown)" gracefully or document as unfixable).
 - [ ] Context indicator denominator: use auto-compact budget (100k) rather than raw window.
 - [ ] Per-conversation token limit (default OFF): persist `Option<TokenLimit { max_tokens, period }>` in `ThreadMetadata`, UI chevron/popover next to `TokenUsageTooltip` in `render_token_usage`, per-thread usage query, enforce on send + stop in-flight turn on exceed, warning banner.
+- [x] `cargo check -p agent -p agent_ui` passes.
 - [ ] `./script/clippy` + `agent_ui` tests.
-- [ ] Commit, push `main`, tag `v1.31.0-my.17`, download release asset, `rsync` into `~/.local/my-zed.app`, verify `--version`, tell user to restart.
+- [ ] Commit, push `main`, tag `v1.31.0-my.18`, download release asset, `rsync` into `~/.local/my-zed.app`, verify `--version`, tell user to restart.
 
 ## New requests (after install)
 
@@ -38,6 +39,9 @@ Reply to the user in Russian.
 - [ ] Enable sensible defaults on this device.
 
 ### 3. Memory hygiene
+- [x] CONFIRMED BUG: startup maintenance decompressed **every** thread of **every** project (`run_maintenance` -> `list_threads` reads `data` blob). This is the "all chats of all projects loaded at start" hole the user suspected.
+  Fixed: `estimated_tokens` cached column + `threads_list_metadata_v2` index; maintenance now only reads metadata and skips threads it cannot evaluate (cheap `NULL` gate, backfilled lazily on next save).
+- [ ] Verify with a profile/log that startup no longer touches thread blobs.
 - [ ] jemalloc tunables (`madvise`, `dirty_decay_ms`/`muzzy_decay_ms`, `--purge-delay`) so RAM returns to OS.
 - [ ] Trim GPUI caches/frame caches, drop unused `Entity`, close idle `LanguageServer`s, project search index limits, buffer glyph caches.
 - [ ] Measure RSS before/after; enable recommended defaults on this device.

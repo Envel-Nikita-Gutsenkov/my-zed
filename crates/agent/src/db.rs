@@ -17,7 +17,7 @@ use sqlez::{
     statement::Statement,
 };
 use std::{
-    io::{BufWriter, ErrorKind, Write as _},
+    io::{ErrorKind, Write as _},
     path::PathBuf,
     sync::Arc,
 };
@@ -38,6 +38,10 @@ pub struct DbThreadMetadata {
     /// The workspace folder paths this thread was created against, sorted
     /// lexicographically. Used for grouping threads by project in the sidebar.
     pub folder_paths: PathList,
+    /// Rough size of the thread's transcript in tokens, used to decide whether a
+    /// thread is even worth loading when pruning history. `0` means the value was
+    /// never computed for threads saved before the column existed.
+    pub estimated_tokens: u64,
 }
 
 impl From<&DbThreadMetadata> for acp_thread::AgentSessionInfo {
@@ -483,7 +487,7 @@ pub(crate) struct ThreadsDatabase {
     save_count: std::sync::atomic::AtomicUsize,
 }
 
-const LIST_THREADS_QUERY: &str = "SELECT id, parent_id, folder_paths, folder_paths_order, summary, updated_at, created_at FROM threads ORDER BY updated_at DESC, created_at DESC";
+const LIST_THREADS_QUERY: &str = "SELECT id, parent_id, folder_paths, folder_paths_order, summary, updated_at, created_at, estimated_tokens FROM threads ORDER BY updated_at DESC, created_at DESC";
 
 struct GlobalThreadsDatabase(Shared<Task<Result<Arc<ThreadsDatabase>, Arc<anyhow::Error>>>>);
 
@@ -569,13 +573,26 @@ impl ThreadsDatabase {
             }
         }
 
+        // Cached token estimate of the thread body, so background maintenance can
+        // decide whether a thread needs shrinking without decompressing it.
+        // `NULL` marks a thread written before this column existed.
+        if let Ok(mut s) = connection.exec(indoc! {"
+            ALTER TABLE threads ADD COLUMN estimated_tokens INTEGER;
+        "})
+        {
+            s().ok();
+        }
+
         // The columns added above are stored after the `data` blob, so reading
         // them from the table walks every thread's overflow pages. This index
         // covers `LIST_THREADS_QUERY`, so listing threads never touches the blobs.
+        // It is recreated under a new name because an existing index's column list
+        // cannot be extended in place.
         connection
             .exec(indoc! {"
-                CREATE INDEX IF NOT EXISTS threads_list_metadata ON threads (
-                    updated_at, created_at, id, parent_id, folder_paths, folder_paths_order, summary
+                DROP INDEX IF EXISTS threads_list_metadata;
+                CREATE INDEX IF NOT EXISTS threads_list_metadata_v2 ON threads (
+                    updated_at, created_at, id, parent_id, folder_paths, folder_paths_order, summary, estimated_tokens
                 )
             "})
             .and_then(|mut create_index| create_index())
@@ -685,18 +702,17 @@ impl ThreadsDatabase {
                     Some(serialized_folder_paths.order),
                 )
             };
+        let serialized = serde_json::to_vec(&SerializedThread {
+            thread,
+            version: DbThread::VERSION,
+        })?;
+        // Approximate token count of the stored history, used by startup
+        // maintenance to decide which oversized threads need trimming without
+        // decompressing every thread's blob. Four bytes per token is the usual
+        // rough ratio for JSON-encoded English text.
+        let estimated_tokens = (serialized.len() / 4) as u64;
         let mut encoder = zstd::stream::Encoder::new(Vec::new(), COMPRESSION_LEVEL)?;
-        {
-            let mut writer = BufWriter::new(&mut encoder);
-            serde_json::to_writer(
-                &mut writer,
-                &SerializedThread {
-                    thread,
-                    version: DbThread::VERSION,
-                },
-            )?;
-            writer.flush()?;
-        }
+        encoder.write_all(&serialized)?;
         let compressed = encoder.finish()?;
 
         let connection = connection.lock();
@@ -709,15 +725,16 @@ impl ThreadsDatabase {
         // created, not when it was saved to the database.
         let created_at = updated_at.clone();
 
-        let mut insert = connection.exec_bound::<(Arc<str>, Option<Arc<str>>, Option<String>, Option<String>, String, String, DataType, Vec<u8>, String)>(indoc! {"
-            INSERT INTO threads (id, parent_id, folder_paths, folder_paths_order, summary, updated_at, data_type, data, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        let mut insert = connection.exec_bound::<(Arc<str>, Option<Arc<str>>, Option<String>, Option<String>, String, String, i64, DataType, Vec<u8>, String)>(indoc! {"
+            INSERT INTO threads (id, parent_id, folder_paths, folder_paths_order, summary, updated_at, estimated_tokens, data_type, data, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             ON CONFLICT(id) DO UPDATE SET
                 parent_id = excluded.parent_id,
                 folder_paths = excluded.folder_paths,
                 folder_paths_order = excluded.folder_paths_order,
                 summary = excluded.summary,
                 updated_at = excluded.updated_at,
+                estimated_tokens = excluded.estimated_tokens,
                 data_type = excluded.data_type,
                 data = excluded.data
         "})?;
@@ -729,6 +746,7 @@ impl ThreadsDatabase {
             folder_paths_order_str,
             title,
             updated_at,
+            estimated_tokens as i64,
             data_type,
             data,
             created_at,
@@ -751,6 +769,7 @@ impl ThreadsDatabase {
                 String,
                 String,
                 Option<String>,
+                Option<i64>,
             )>(LIST_THREADS_QUERY)?;
 
             let rows = select(())?;
@@ -764,6 +783,7 @@ impl ThreadsDatabase {
                 summary,
                 updated_at,
                 created_at,
+                estimated_tokens,
             ) in rows
             {
                 let folder_paths = folder_paths
@@ -787,6 +807,7 @@ impl ThreadsDatabase {
                     updated_at: DateTime::parse_from_rfc3339(&updated_at)?.with_timezone(&Utc),
                     created_at,
                     folder_paths,
+                    estimated_tokens: estimated_tokens.unwrap_or(0).max(0) as u64,
                 });
             }
 
