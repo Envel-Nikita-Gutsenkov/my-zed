@@ -1,4 +1,6 @@
-use agent::{cached_cli_models, detect_installed_clis, refresh_cli_models};
+use agent::{
+    cached_cli_models, detect_installed_clis, has_attempted_cli_models, refresh_cli_models,
+};
 use agent_settings::{AgentSettings, SupervisorBackend};
 use fs::Fs;
 use gpui::{ScrollHandle, prelude::*};
@@ -17,6 +19,18 @@ pub(crate) fn render_supervisor_settings_page(
     let settings = AgentSettings::get_global(cx).supervisor.clone();
     let detected_clis = detect_installed_clis();
     let cached_models = cached_cli_models(&settings.cli_command);
+    if cached_models.is_empty() && !has_attempted_cli_models(&settings.cli_command) {
+        let cli_cmd = settings.cli_command.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = refresh_cli_models(&cli_cmd);
+                })
+                .await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
 
     let backend_label = match settings.backend {
         SupervisorBackend::Auto => "Auto (CLI + MCP)",
@@ -306,7 +320,7 @@ pub(crate) fn render_supervisor_settings_page(
                                         supervisor.effort = None;
                                     });
                                 });
-                                for effort in ["low", "medium", "high", "xhigh", "max"] {
+                                for effort in ["off", "low", "medium", "high", "xhigh", "max"] {
                                     let effort_str = effort.to_string();
                                     menu = menu.entry(effort, None, move |_, cx| {
                                         let value = effort_str.clone();

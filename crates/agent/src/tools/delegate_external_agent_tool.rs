@@ -23,6 +23,9 @@ const MAX_OUTPUT_CHARS: usize = 32_000;
 static CLI_MODELS_CACHE: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static CLI_MODELS_ATTEMPTED: LazyLock<Mutex<BTreeSet<String>>> =
+    LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
 /// Well-known external agent CLIs that can be auto-detected on PATH or in standard user bin directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedExternalCli {
@@ -122,10 +125,17 @@ pub fn cached_cli_models(cli_command: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Returns whether model discovery has already been attempted for this CLI.
+pub fn has_attempted_cli_models(cli_command: &str) -> bool {
+    let key = cli_binary_name(cli_command);
+    CLI_MODELS_ATTEMPTED.lock().contains(&key)
+}
+
 /// Queries the given CLI for its available models (e.g. `agy models`, `opencode models`),
 /// caches the result, and returns the discovered model IDs.
 pub fn refresh_cli_models(cli_command: &str) -> Vec<String> {
     let binary = cli_binary_name(cli_command);
+    CLI_MODELS_ATTEMPTED.lock().insert(binary.clone());
     let Some(executable) = resolve_cli_executable(cli_command) else {
         return Vec::new();
     };
@@ -181,18 +191,33 @@ fn parse_models_list(stdout: &str) -> Vec<String> {
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty()
+            || trimmed.starts_with("Fetching")
             || trimmed.starts_with("ERROR")
             || trimmed.starts_with("WARN")
             || trimmed.starts_with("INFO")
             || trimmed.starts_with("Available")
             || trimmed.starts_with("Usage")
             || trimmed.starts_with('#')
-            || trimmed.contains(' ')
         {
             continue;
         }
-        if !models.iter().any(|existing| existing == trimmed) {
-            models.push(trimmed.to_string());
+        // `agy models` prints `<model_id>\t<Display Name>`, while `opencode models` prints `<model_id>`.
+        let Some(model_id) = trimmed
+            .split(['\t', ' '])
+            .next()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !model_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+        {
+            continue;
+        }
+        if !models.iter().any(|existing| existing == model_id) {
+            models.push(model_id.to_string());
         }
     }
     models
@@ -1206,11 +1231,15 @@ mod tests {
         );
 
         let models = parse_models_list(
-            "INFO starting\nopencode/beam-free\nopencode/claude-haiku-5-5\nUsage: foo\n",
+            "INFO starting\nFetching available models...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\nopencode/beam-free\nopencode/claude-haiku-5-5\nUsage: foo\n",
         );
         assert_eq!(
             models,
-            vec!["opencode/beam-free", "opencode/claude-haiku-5-5"]
+            vec![
+                "gemini-4-hydrogen-high",
+                "opencode/beam-free",
+                "opencode/claude-haiku-5-5",
+            ]
         );
     }
 
