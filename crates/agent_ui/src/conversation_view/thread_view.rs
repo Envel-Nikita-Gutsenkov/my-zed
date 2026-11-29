@@ -4,6 +4,7 @@ use crate::{
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
     open_abs_path_at_point, project_path_for_file_link,
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
+    token_usage_page::format_tokens,
 };
 use agent_client_protocol::v2::schema as acp_v2;
 use std::{cell::RefCell, path::Path};
@@ -2229,6 +2230,25 @@ impl ThreadView {
 
         if self.is_loading_contents {
             return;
+        }
+
+        if let Some(limit) = self.token_limit(cx) {
+            let used = thread
+                .read(cx)
+                .token_usage()
+                .map(|usage| usage.used_tokens)
+                .unwrap_or(0);
+            if used >= limit {
+                self.handle_thread_error(
+                    anyhow!(
+                        "This chat reached its token limit ({} of {}). Raise the limit in the token usage tooltip or start a new chat.",
+                        used,
+                        limit
+                    ),
+                    cx,
+                );
+                return;
+            }
         }
 
         let message_editor = self.message_editor.clone();
@@ -5821,6 +5841,7 @@ impl ThreadView {
                                     .children(self.render_activity_status_label(cx))
                                     .children(discard_draft_button)
                                     .children(self.render_token_usage(cx))
+                                    .child(self.render_token_limit_toggle(cx))
                                     .children(self.profile_selector.clone())
                                     .map(|this| match self.config_options_view.clone() {
                                         Some(config_view) => this.child(config_view),
@@ -7261,6 +7282,80 @@ impl ThreadView {
                 .entry(self.root_thread_id)
                 .is_some_and(|metadata| metadata.auto_continue)
         })
+    }
+
+    fn token_limit(&self, cx: &App) -> Option<u64> {
+        ThreadMetadataStore::try_global(cx)
+            .and_then(|store| store.read(cx).entry(self.root_thread_id))
+            .and_then(|metadata| metadata.token_limit)
+    }
+
+    /// Cycles the per-chat budget through a short list of presets.
+    ///
+    /// A free-form input would be nicer, but a fixed set keeps the affordance
+    /// discoverable and one click away, which matters for something the user
+    /// changes mid-conversation.
+    fn cycle_token_limit(&mut self, cx: &mut Context<Self>) {
+        const PRESETS: [Option<u64>; 5] = [
+            None,
+            Some(100_000),
+            Some(250_000),
+            Some(500_000),
+            Some(1_000_000),
+        ];
+
+        let Some(store) = ThreadMetadataStore::try_global(cx) else {
+            return;
+        };
+        let current = self.token_limit(cx);
+        let next_index = PRESETS
+            .iter()
+            .position(|preset| *preset == current)
+            .map_or(1, |index| (index + 1) % PRESETS.len());
+        store.update(cx, |store, cx| {
+            store.set_token_limit(self.root_thread_id, PRESETS[next_index], cx);
+        });
+    }
+
+    fn render_token_limit_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let limit = self.token_limit(cx);
+        let label = match limit {
+            Some(limit) => format_tokens(limit),
+            None => "no limit".to_string(),
+        };
+        let tooltip = match limit {
+            Some(_) => format!(
+                "This chat stops sending requests after {label} tokens. Click for the next preset."
+            ),
+            None => "No token budget for this chat. Click to set one.".to_string(),
+        };
+
+        h_flex()
+            .id("token-limit-toggle")
+            .px_1p5()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .gap_1()
+            .child(
+                Icon::new(IconName::CountdownTimer)
+                    .size(IconSize::XSmall)
+                    .color(if limit.is_some() {
+                        Color::Accent
+                    } else {
+                        Color::Muted
+                    }),
+            )
+            .child(
+                Label::new(label)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cycle_token_limit(cx);
+            }))
     }
 
     fn render_browser_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {

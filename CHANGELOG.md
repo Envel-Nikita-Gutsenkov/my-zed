@@ -4,6 +4,20 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.24
+
+### Agent
+
+- Chats have an optional token limit. It is offered from the composer next to
+  the context indicator (25k / 50k / 100k / 200k), defaults to off, is saved
+  with the thread and is cleared from the same menu. Requests that would exceed
+  the limit are refused locally instead of being sent to the provider.
+
+### Build
+
+- Added `script/prune-target`, which reclaims space from `target/` without
+  deleting the dependency builds that keep incremental compiles fast.
+
 ## 1.31.0-my.23
 
 ### Build

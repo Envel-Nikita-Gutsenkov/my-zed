@@ -753,7 +753,7 @@ fn format_percent(percent: u64) -> String {
     format!("{percent}%")
 }
 
-fn format_tokens(tokens: u64) -> String {
+pub(crate) fn format_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000_000 {
         format!("{:.2}B", tokens as f64 / 1_000_000_000.)
     } else if tokens >= 1_000_000 {
