@@ -4,6 +4,14 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.22
+
+### Build
+
+- Pushing a release tag no longer starts a cold hour-long compile. Tag pushes
+  now hand the release to a run on `main`, which reuses the warm build cache
+  and publishes the same assets within minutes.
+
 ## 1.31.0-my.21
 
 ### Build
