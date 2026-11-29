@@ -20,6 +20,16 @@ upstream Zed. It is not a chronological log: the fork ships as a single version.
   buckets now shows a detailed tooltip (timestamp, total, input, output, cache
   read/write, saved tokens, requests), and the Providers breakdown merges
   case-insensitive duplicates (such as `OpenCode` and `opencode`).
+- Expanded `token_savings.ephemeral_tools` in `default.json` with
+  `find_references`, `web_search`, and `list_agents_and_models` so transient
+  lookup results are dropped after 2 turns without affecting recent context or
+  prompt caching.
+
+### Build
+
+- Linux release builds in `.github/workflows/release.yml` now link with `lld`
+  (`clang` + `-fuse-ld=lld`) and set `CARGO_INCREMENTAL=0` to speed up linking
+  and reduce CI disk/memory usage.
 
 ## 1.31.0-my.24
 

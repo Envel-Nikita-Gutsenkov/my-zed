@@ -46,6 +46,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
   # Release profile overrides keep hosted runners from spending hours on thin
   # LTO with a single codegen unit. Overridable via env, so the bundle scripts
   # (which force `--release`) still benefit.
@@ -95,6 +96,8 @@ jobs:
     env:
       ZED_RELEASE_CHANNEL: ${{ needs.prepare.outputs.channel }}
       ZED_APP_VERSION: ${{ needs.prepare.outputs.version }}
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
