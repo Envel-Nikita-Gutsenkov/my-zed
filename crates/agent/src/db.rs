@@ -1351,6 +1351,7 @@ mod tests {
             updated_at: Utc::now(),
             created_at: None,
             folder_paths: PathList::default(),
+            estimated_tokens: 0,
         };
         let session_info = acp_thread::AgentSessionInfo::from(&metadata);
 

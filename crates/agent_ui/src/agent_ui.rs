@@ -1076,6 +1076,7 @@ mod tests {
                 enabled: false,
                 threshold: agent_settings::AutoCompactThreshold::DEFAULT,
             },
+            tool_output_token_limit: 10_000,
             enable_feedback: false,
             expand_edit_card: true,
             expand_terminal_card: true,
