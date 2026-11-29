@@ -12715,43 +12715,43 @@ impl ThreadView {
                                 .color(Color::Muted)
                                 .buffer_font(cx),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().colors().text)
-                                .child(if output_text.trim().is_empty() {
-                                    "(no output)".to_string()
-                                } else {
-                                    output_text.to_string()
-                                }),
-                        ),
+                        .child(div().text_xs().text_color(cx.theme().colors().text).child(
+                            if output_text.trim().is_empty() {
+                                "(no output)".to_string()
+                            } else {
+                                output_text.to_string()
+                            },
+                        )),
                 )
                 .into_any_element();
         }
 
         v_flex()
-            .children(tool_call.content().iter().enumerate().map(
-                |(content_ix, content)| {
-                    let output_id = SharedString::from(format!(
-                        "tool-call-output-{entry_ix}-{content_ix}"
-                    ));
-                    div()
-                        .id(output_id.clone())
-                        .debug_selector(move || output_id.to_string())
-                        .child(self.render_tool_call_content(
-                            active_session_id,
-                            entry_ix,
-                            content,
-                            content_ix,
-                            tool_call,
-                            use_card_layout,
-                            failed_or_canceled,
-                            focus_handle,
-                            window,
-                            cx,
-                        ))
-                },
-            ))
+            .children(
+                tool_call
+                    .content()
+                    .iter()
+                    .enumerate()
+                    .map(|(content_ix, content)| {
+                        let output_id =
+                            SharedString::from(format!("tool-call-output-{entry_ix}-{content_ix}"));
+                        div()
+                            .id(output_id.clone())
+                            .debug_selector(move || output_id.to_string())
+                            .child(self.render_tool_call_content(
+                                active_session_id,
+                                entry_ix,
+                                content,
+                                content_ix,
+                                tool_call,
+                                use_card_layout,
+                                failed_or_canceled,
+                                focus_handle,
+                                window,
+                                cx,
+                            ))
+                    }),
+            )
             .into_any_element()
     }
 
