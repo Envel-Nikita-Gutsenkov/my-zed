@@ -19,8 +19,10 @@ Reply to the user in Russian.
 - [ ] Context indicator denominator: use auto-compact budget (100k) rather than raw window.
 - [ ] Per-conversation token limit (default OFF): persist `Option<TokenLimit { max_tokens, period }>` in `ThreadMetadata`, UI chevron/popover next to `TokenUsageTooltip` in `render_token_usage`, per-thread usage query, enforce on send + stop in-flight turn on exceed, warning banner.
 - [x] `cargo check -p agent -p agent_ui` passes.
-- [ ] `./script/clippy` + `agent_ui` tests.
-- [ ] Commit, push `main`, tag `v1.31.0-my.18`, download release asset, `rsync` into `~/.local/my-zed.app`, verify `--version`, tell user to restart.
+- [x] Committed + pushed; tags `my.18` (startup fix), `my.19` (hover rows), `my.20` (provider id) released.
+- [x] Installed `v1.31.0-my.20` into `~/.local/my-zed.app` (`zed --version` verified).
+- [x] Deleted broken `my.21`/`my.22` releases+tags (I had made releases stop triggering on tags; restored in `my.23`).
+- [ ] Wait for `my.23` (build/disk commit + restored tag-triggered release) and install over `.20`.
 
 ## New requests (after install)
 
