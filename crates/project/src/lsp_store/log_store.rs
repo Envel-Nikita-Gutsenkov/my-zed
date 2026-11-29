@@ -20,7 +20,7 @@ use util::ResultExt as _;
 
 use crate::{LanguageServerLogType, LspStore, Project, ProjectItem as _};
 
-const MAX_STORED_LOG_ENTRIES: usize = 2000;
+const MAX_STORED_LOG_ENTRIES: usize = 500;
 const MAX_PENDING_REQUESTS: usize = MAX_STORED_LOG_ENTRIES;
 
 pub fn init(on_headless_host: bool, cx: &mut App) -> Entity<LogStore> {
@@ -171,7 +171,7 @@ impl LanguageServerState {
         if self.has_log_stream(LogKind::Rpc) {
             self.rpc_state
                 .get_or_insert_with(|| LanguageServerRpcState {
-                    rpc_messages: VecDeque::with_capacity(MAX_STORED_LOG_ENTRIES),
+                    rpc_messages: VecDeque::new(),
                     header_state: RpcLogHeaderState::default(),
                     request_tracker: RpcRequestTracker::default(),
                 });
@@ -758,8 +758,8 @@ impl LogStore {
                     worktree_id: None,
                     server: server.as_ref().map(Arc::downgrade),
                     rpc_state: None,
-                    log_messages: VecDeque::with_capacity(MAX_STORED_LOG_ENTRIES),
-                    trace_messages: VecDeque::with_capacity(MAX_STORED_LOG_ENTRIES),
+                    log_messages: VecDeque::new(),
+                    trace_messages: VecDeque::new(),
                     trace_level: TraceValue::Off,
                     log_level: MessageType::LOG,
                     io_logs_subscription: None,
