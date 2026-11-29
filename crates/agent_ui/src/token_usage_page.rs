@@ -107,7 +107,7 @@ impl BreakdownKind {
     fn group_by(self) -> Option<TokenUsageGroupBy> {
         match self {
             BreakdownKind::Chats => Some(TokenUsageGroupBy::Thread),
-            BreakdownKind::Projects => None,
+            BreakdownKind::Projects => Some(TokenUsageGroupBy::Thread),
             BreakdownKind::Models => Some(TokenUsageGroupBy::Model),
             BreakdownKind::Providers => Some(TokenUsageGroupBy::Provider),
         }
