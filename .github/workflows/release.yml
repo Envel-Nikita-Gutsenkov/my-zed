@@ -81,32 +81,9 @@ jobs:
           echo "channel=${channel:-stable}" >> "$GITHUB_OUTPUT"
           echo "Releasing $version on channel ${channel:-stable}"
 
-  # A tag push cannot reuse the default-branch cache scope, so building there is
-  # always cold. Instead of compiling for an hour per tag, hand the tag straight
-  # to a warm run on main, using the same inputs a manual dispatch would.
-  dispatch-on-main:
-    name: Dispatch warm build on main
-    needs: prepare
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      actions: write
-    steps:
-      - name: Start release on main
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          CHANNEL: ${{ needs.prepare.outputs.channel }}
-        run: >-
-          gh workflow run release.yml --ref main
-          -f version="$VERSION" -f channel="$CHANNEL"
-
   linux:
     name: Build Linux (${{ matrix.arch }})
     needs: prepare
-    if: github.event_name != 'push'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     strategy:
@@ -168,7 +145,6 @@ jobs:
   windows:
     name: Build Windows (x86_64)
     needs: prepare
-    if: github.event_name != 'push'
     runs-on: windows-2022
     timeout-minutes: 300
     env:
