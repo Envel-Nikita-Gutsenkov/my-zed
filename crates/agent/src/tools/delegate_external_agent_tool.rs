@@ -833,4 +833,107 @@ mod tests {
 
         assert!(state.active_cooldown(now + Duration::from_secs(301)).is_none());
     }
+
+    #[gpui::test]
+    async fn test_run_external_cli_tracks_changed_files_and_rate_limit(cx: &mut gpui::TestAppContext) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let work_dir = temp_dir.path();
+
+        // Initialize a temporary git repo so git status/diff tracking is exercised.
+        let init = util::command::new_std_command("git")
+            .args(["init"])
+            .current_dir(work_dir)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+
+        std::fs::write(work_dir.join("existing.txt"), "before\n").unwrap();
+        let add = util::command::new_std_command("git")
+            .args(["add", "existing.txt"])
+            .current_dir(work_dir)
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+        let commit = util::command::new_std_command("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ])
+            .current_dir(work_dir)
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+
+        // Create a fake CLI script that modifies a tracked file, creates an untracked file,
+        // and prints JSON output.
+        let script_path = work_dir.join("fake-cli.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(
+                &script_path,
+                "#!/bin/sh\necho 'after' > existing.txt\necho 'new' > created.txt\necho '{\"conversation_id\":\"c-1\",\"response\":\"Applied changes\"}'\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).unwrap();
+        }
+
+        let input = DelegateExternalAgentInput {
+            label: "Test".to_string(),
+            task_kind: ExternalTaskKind::Fix,
+            prompt: "Update files".to_string(),
+            session_id: None,
+            model: None,
+            timeout_secs: Some(30),
+        };
+        let background = cx.executor().clone();
+        let output = run_external_cli(
+            script_path.to_str().unwrap(),
+            work_dir,
+            &input,
+            None,
+            None,
+            30,
+            &background,
+        )
+        .await
+        .expect("fake CLI should succeed");
+
+        assert_eq!(output.status, ExternalAgentStatus::Success);
+        assert_eq!(output.session_id.as_deref(), Some("c-1"));
+        assert_eq!(output.output, "Applied changes");
+        assert!(output.changed_files.contains(&"existing.txt".to_string()));
+        assert!(output.changed_files.contains(&"created.txt".to_string()));
+        assert!(output.git_diff_stat.as_deref().unwrap_or("").contains("existing.txt"));
+
+        // Now simulate a 429 rate limit error from the CLI.
+        #[cfg(unix)]
+        {
+            std::fs::write(
+                &script_path,
+                "#!/bin/sh\necho 'HTTP 429 RESOURCE_EXHAUSTED: quota exceeded' >&2\nexit 1\n",
+            )
+            .unwrap();
+        }
+        let rate_limited = run_external_cli(
+            script_path.to_str().unwrap(),
+            work_dir,
+            &input,
+            None,
+            None,
+            30,
+            &background,
+        )
+        .await
+        .expect("rate limit outcome is returned as Ok with RateLimited status");
+        assert_eq!(rate_limited.status, ExternalAgentStatus::RateLimited);
+        assert!(rate_limited.fallback_guidance.is_some());
+    }
 }
