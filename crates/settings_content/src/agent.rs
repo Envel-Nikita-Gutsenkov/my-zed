@@ -214,6 +214,60 @@ pub struct AutoCompactSettingsContent {
     pub threshold: Option<AutoCompactThreshold>,
 }
 
+/// Which external agent backend the supervisor should use when delegating tasks.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorBackend {
+    /// Use both the configured external CLI (e.g. `agy`) and connected MCP servers.
+    #[default]
+    Auto,
+    /// Use only the Antigravity CLI (`agy`) or configured external CLI command.
+    AntigravityCli,
+    /// Use only connected MCP servers for delegation (no external CLI process).
+    McpOnly,
+}
+
+/// Settings for Supervisor mode, where Zed's native agent can delegate
+/// subtasks (investigate, fix, implement) to an external CLI agent or
+/// connected MCP servers, inspect their changes, and gracefully fall back
+/// when quotas or rate limits are reached.
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
+pub struct SupervisorSettingsContent {
+    /// Whether supervisor mode is enabled by default for new agent threads.
+    ///
+    /// Default: false
+    pub enabled: Option<bool>,
+    /// Which external agent backend to use when supervisor mode is active.
+    ///
+    /// Default: "auto"
+    pub backend: Option<SupervisorBackend>,
+    /// Optional model identifier passed to the external CLI agent (e.g. `agy --model ...`).
+    /// Leave unset to use the CLI's default authorized model.
+    pub model: Option<String>,
+    /// Optional reasoning effort passed to the external CLI agent (`low`, `medium`, `high`, `xhigh`, `max`).
+    pub effort: Option<String>,
+    /// External CLI executable name or path.
+    ///
+    /// Default: "agy"
+    pub cli_command: Option<String>,
+    /// Maximum runtime in seconds for a single external CLI delegation call.
+    ///
+    /// Default: 300
+    pub timeout_secs: Option<u64>,
+    /// Cooldown in seconds after a rate-limit or quota error before the
+    /// external CLI may be called again, preventing repeated requests.
+    ///
+    /// Default: 300
+    pub rate_limit_cooldown_secs: Option<u64>,
+    /// Whether the supervisor may also delegate through connected MCP servers.
+    ///
+    /// Default: true
+    pub allow_mcp_delegation: Option<bool>,
+}
+
 /// Fine-grained token-saving controls applied when building a model request.
 ///
 /// Unlike compaction (which summarizes the whole conversation), these options
@@ -510,6 +564,9 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub auto_continue: Option<bool>,
+    /// Settings for Supervisor mode (delegating subtasks to an external CLI
+    /// agent or connected MCP servers with verification and quota fallback).
+    pub supervisor: Option<SupervisorSettingsContent>,
     /// Whether to show thumb buttons for feedback in the agent panel.
     ///
     /// Default: true

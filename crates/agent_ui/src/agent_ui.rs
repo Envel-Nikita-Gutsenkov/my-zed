@@ -1097,6 +1097,7 @@ mod tests {
             },
             thinking_display: Default::default(),
             auto_continue: Default::default(),
+            supervisor: Default::default(),
             thread_maintenance: Default::default(),
             token_savings: Default::default(),
         };

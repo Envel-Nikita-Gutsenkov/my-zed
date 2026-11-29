@@ -4,6 +4,23 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.25
+
+### Agent
+
+- Added **Supervisor Mode** (off by default): a per-chat toolbar button and
+  menu in the agent composer, plus a dedicated **Supervisor & External
+  Delegation** settings page (`agent.supervisor`). When enabled, the native
+  agent acts as a supervisor that can delegate subtasks (`investigate`, `fix`,
+  `implement`, `review`) to an external CLI agent (defaulting to Antigravity
+  CLI `agy`) and/or connected MCP servers, inspect `changed_files` and
+  `git diff --stat` before accepting work, and respect rate-limit cooldowns
+  with automatic fallback to native tools.
+- Fixed the Token Usage page (`token_usage_page.rs`): hovering over timeline
+  buckets now shows a detailed tooltip (timestamp, total, input, output, cache
+  read/write, saved tokens, requests), and the Providers breakdown merges
+  case-insensitive duplicates (such as `OpenCode` and `opencode`).
+
 ## 1.31.0-my.24
 
 ### Agent

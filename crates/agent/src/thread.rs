@@ -3,7 +3,8 @@ use crate::{
     CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
     DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
     GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool,
-    ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SpawnAgentTool,
+    DelegateExternalAgentTool, ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool,
+    SpawnAgentTool, SupervisorRuntimeState,
     SystemPromptTemplate, Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool,
     WriteFileTool, decide_permission_from_settings,
 };
@@ -20,7 +21,7 @@ use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::{
     AgentProfileId, AgentProfileSettings, AgentSettings, AutoCompactThreshold, COMPACTION_PROMPT,
     RequestHistorySettings, SUMMARIZE_THREAD_DETAILED_PROMPT, SUMMARIZE_THREAD_PROMPT,
-    TokenSavingsSettings, builtin_profiles,
+    SupervisorBackend, TokenSavingsSettings, builtin_profiles,
 };
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Local, Utc};
@@ -1990,6 +1991,14 @@ pub struct Thread {
     /// `.agent/TODO.md`. Toggled per-thread by the checklist button and never
     /// persisted, so new threads start with the log off.
     todo_log_enabled: bool,
+    /// Whether Supervisor mode is enabled for this chat, allowing the agent to
+    /// delegate subtasks to an external CLI agent and/or connected MCP servers.
+    supervisor_enabled: bool,
+    /// Selected external delegation backend for Supervisor mode in this chat.
+    supervisor_backend: SupervisorBackend,
+    /// Shared runtime state (per-thread model override and rate-limit cooldown)
+    /// for `DelegateExternalAgentTool`.
+    supervisor_runtime_state: Arc<parking_lot::Mutex<SupervisorRuntimeState>>,
 }
 
 impl Thread {
@@ -2067,6 +2076,8 @@ impl Thread {
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = AgentSettings::get_global(cx);
+        let supervisor_enabled = settings.supervisor.enabled;
+        let supervisor_backend = settings.supervisor.backend;
         let (profile_id, profile_downgraded_for_restricted_workspace) =
             Self::profile_for_restricted_workspace(settings.default_profile.clone(), &project, cx);
         let enable_thinking = settings
@@ -2140,6 +2151,11 @@ impl Thread {
             sandbox_grants: Rc::new(RefCell::new(ThreadSandboxGrants::default())),
             browser_enabled: false,
             todo_log_enabled: false,
+            supervisor_enabled,
+            supervisor_backend,
+            supervisor_runtime_state: Arc::new(parking_lot::Mutex::new(
+                SupervisorRuntimeState::default(),
+            )),
         }
     }
 
@@ -2158,6 +2174,9 @@ impl Thread {
             parent.profile_downgraded_for_restricted_workspace;
         self.browser_enabled = parent.browser_enabled;
         self.todo_log_enabled = parent.todo_log_enabled;
+        self.supervisor_enabled = parent.supervisor_enabled;
+        self.supervisor_backend = parent.supervisor_backend;
+        self.supervisor_runtime_state = parent.supervisor_runtime_state.clone();
     }
 
     /// Whether the agent may use browser tools in this chat.
@@ -2213,6 +2232,62 @@ impl Thread {
             self.ignore_todo_log_in_git(cx);
         }
         cx.notify();
+    }
+
+    pub fn supervisor_enabled(&self) -> bool {
+        self.supervisor_enabled
+    }
+
+    pub fn set_supervisor_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.supervisor_enabled == enabled {
+            return;
+        }
+        self.supervisor_enabled = enabled;
+        self.refresh_turn_tools(cx);
+        cx.notify();
+    }
+
+    pub fn supervisor_backend(&self) -> SupervisorBackend {
+        self.supervisor_backend
+    }
+
+    pub fn set_supervisor_backend(&mut self, backend: SupervisorBackend, cx: &mut Context<Self>) {
+        if self.supervisor_backend == backend {
+            return;
+        }
+        self.supervisor_backend = backend;
+        self.refresh_turn_tools(cx);
+        cx.notify();
+    }
+
+    pub fn supervisor_model(&self, cx: &App) -> Option<String> {
+        self.supervisor_runtime_state
+            .lock()
+            .model_override
+            .clone()
+            .or_else(|| AgentSettings::get_global(cx).supervisor.model.clone())
+    }
+
+    pub fn set_supervisor_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        let normalized = model
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.supervisor_runtime_state.lock().model_override = normalized;
+        cx.notify();
+    }
+
+    pub fn connected_mcp_server_ids(&self, cx: &App) -> Vec<String> {
+        let mut servers: Vec<String> = self
+            .context_server_registry
+            .read(cx)
+            .servers()
+            .filter(|(server_id, tools)| {
+                server_id.0.as_ref() != BROWSER_CONTEXT_SERVER_ID && !tools.is_empty()
+            })
+            .map(|(server_id, _)| server_id.0.to_string())
+            .collect();
+        servers.sort();
+        servers
     }
 
     fn ignore_todo_log_in_git(&self, cx: &mut Context<Self>) {
@@ -2610,6 +2685,11 @@ impl Thread {
             // Not persisted; the TODO log always starts off when a thread is
             // reloaded or reopened.
             todo_log_enabled: false,
+            supervisor_enabled: AgentSettings::get_global(cx).supervisor.enabled,
+            supervisor_backend: AgentSettings::get_global(cx).supervisor.backend,
+            supervisor_runtime_state: Arc::new(parking_lot::Mutex::new(
+                SupervisorRuntimeState::default(),
+            )),
         }
     }
 
@@ -3024,6 +3104,10 @@ impl Thread {
         // `Thread::enabled_tools`.
         self.add_tool(CreateThreadTool::new(environment.clone()));
         self.add_tool(ListAgentsAndModelsTool::new(environment));
+        self.add_tool(DelegateExternalAgentTool::new(
+            self.project.clone(),
+            self.supervisor_runtime_state.clone(),
+        ));
     }
 
     pub fn add_tool<T: AgentTool>(&mut self, tool: T) {
@@ -5359,9 +5443,20 @@ impl Thread {
                 };
 
                 if tool.supports_provider(&model.provider_id())
-                    && profile.is_tool_enabled(profile_tool_name)
+                    && (tool_name.as_ref() == DelegateExternalAgentTool::NAME
+                        || profile.is_tool_enabled(profile_tool_name))
                 {
                     match (tool_name.as_ref(), use_sandboxed_terminal) {
+                        (DelegateExternalAgentTool::NAME, _) => {
+                            let cli_allowed = self.supervisor_enabled
+                                && self.supervisor_backend != SupervisorBackend::McpOnly;
+                            cli_allowed.then(|| {
+                                (
+                                    provider_compatible_tool_name(tool_name.as_ref()).into(),
+                                    tool.clone(),
+                                )
+                            })
+                        }
                         (TerminalTool::NAME, false) | (SandboxedTerminalTool::NAME, true) => {
                             Some((SharedString::from(TerminalTool::NAME), tool.clone()))
                         }
@@ -5381,17 +5476,22 @@ impl Thread {
         let mut context_server_tools = Vec::new();
         let mut seen_tools = tools.keys().cloned().collect::<HashSet<_>>();
         let mut duplicate_tool_names = HashSet::default();
+        let supervisor_allows_mcp = self.supervisor_enabled
+            && self.supervisor_backend != SupervisorBackend::AntigravityCli
+            && AgentSettings::get_global(cx).supervisor.allow_mcp_delegation;
         for (server_id, server_tools) in self.context_server_registry.read(cx).servers() {
             // The per-thread globe toggle is the single authority over the
             // browser server's tools: enabling it in a chat grants access
             // without editing the profile, and disabling it withholds them
-            // again. All other servers keep following the profile.
+            // again. All other servers keep following the profile, or are
+            // also granted when Supervisor mode is enabled with MCP delegation.
             let is_browser_server = server_id.0.as_ref() == BROWSER_CONTEXT_SERVER_ID;
             for (tool_name, tool) in server_tools {
                 let enabled = if is_browser_server {
                     self.browser_enabled
                 } else {
-                    profile.is_context_server_tool_enabled(&server_id.0, &tool_name)
+                    supervisor_allows_mcp
+                        || profile.is_context_server_tool_enabled(&server_id.0, &tool_name)
                 };
                 if enabled {
                     let tool_name: SharedString =
@@ -5547,6 +5647,29 @@ impl Thread {
         log::trace!("Building request messages from {} thread messages", end_ix);
 
         let user_agents_md = UserAgentsMd::global(cx).and_then(|s| s.content().cloned());
+        let supervisor_settings = &AgentSettings::get_global(cx).supervisor;
+        let supervisor_backend_label = self.supervisor_enabled.then(|| match self.supervisor_backend {
+            SupervisorBackend::Auto => format!("Auto ({} CLI + MCP)", supervisor_settings.cli_command),
+            SupervisorBackend::AntigravityCli => {
+                format!("External CLI ({})", supervisor_settings.cli_command)
+            }
+            SupervisorBackend::McpOnly => "MCP Servers Only".to_string(),
+        });
+        let supervisor_model = if self.supervisor_enabled
+            && self.supervisor_backend != SupervisorBackend::McpOnly
+        {
+            self.supervisor_model(cx)
+        } else {
+            None
+        };
+        let supervisor_mcp_servers = if self.supervisor_enabled
+            && self.supervisor_backend != SupervisorBackend::AntigravityCli
+            && supervisor_settings.allow_mcp_delegation
+        {
+            self.connected_mcp_server_ids(cx)
+        } else {
+            Vec::new()
+        };
         let system_prompt = SystemPromptTemplate {
             project: self.project_context.read(cx),
             available_tools,
@@ -5560,6 +5683,10 @@ impl Thread {
             is_linux: cfg!(target_os = "linux"),
             is_windows: cfg!(target_os = "windows"),
             todo_log: self.todo_log_enabled,
+            supervisor_mode: self.supervisor_enabled,
+            supervisor_backend_label,
+            supervisor_model,
+            supervisor_mcp_servers,
         }
         .render(&self.templates)
         .context("failed to build system prompt")

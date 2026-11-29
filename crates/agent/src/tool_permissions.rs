@@ -612,6 +612,7 @@ mod tests {
             play_sound_when_agent_done: PlaySoundWhenAgentDone::default(),
             prevent_idle_sleep: true,
             single_file_review: false,
+            supervisor: Default::default(),
             model_parameters: vec![],
             auto_compact: agent_settings::AutoCompactSettings {
                 enabled: false,

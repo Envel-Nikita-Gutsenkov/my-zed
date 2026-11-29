@@ -18,13 +18,15 @@ use serde::{Deserialize, Serialize};
 use settings::{
     DockPosition, DockSide, IntoGpui, LanguageModelParameters, LanguageModelSelection,
     NotifyWhenAgentWaiting, PlaySoundWhenAgentDone, RegisterSetting, Settings, SettingsContent,
-    SettingsStore, SidebarDockPosition, SidebarSide, ThinkingBlockDisplay, ToolPermissionMode,
-    update_settings_file, update_settings_file_with_completion,
+    SettingsStore, SidebarDockPosition, SidebarSide, SupervisorSettingsContent,
+    ThinkingBlockDisplay, ToolPermissionMode, update_settings_file,
+    update_settings_file_with_completion,
 };
 use util::ResultExt as _;
 
 pub use crate::agent_profile::*;
 pub use crate::user_agents_md::{UserAgentsMd, UserAgentsMdState, init as init_user_agents_md};
+pub use settings::SupervisorBackend;
 
 pub const SUMMARIZE_THREAD_PROMPT: &str = include_str!("prompts/summarize_thread_prompt.txt");
 pub const SUMMARIZE_THREAD_DETAILED_PROMPT: &str =
@@ -285,6 +287,33 @@ fn parse_auto_compact_threshold(raw: &str) -> anyhow::Result<AutoCompactThreshol
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SupervisorSettings {
+    pub enabled: bool,
+    pub backend: SupervisorBackend,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub cli_command: String,
+    pub timeout_secs: u64,
+    pub rate_limit_cooldown_secs: u64,
+    pub allow_mcp_delegation: bool,
+}
+
+impl Default for SupervisorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: SupervisorBackend::Auto,
+            model: None,
+            effort: None,
+            cli_command: "agy".to_string(),
+            timeout_secs: 300,
+            rate_limit_cooldown_secs: 300,
+            allow_mcp_delegation: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, RegisterSetting)]
 pub struct AgentSettings {
     pub enabled: bool,
@@ -325,6 +354,7 @@ pub struct AgentSettings {
     /// Whether the agent is automatically prodded to keep working after each
     /// turn until it writes `ALL DONE`.
     pub auto_continue: bool,
+    pub supervisor: SupervisorSettings,
     pub enable_feedback: bool,
     pub expand_edit_card: bool,
     pub expand_terminal_card: bool,
@@ -965,11 +995,47 @@ impl Settings for AgentSettings {
             message_editor_min_lines: agent.message_editor_min_lines.unwrap(),
             show_turn_stats: agent.show_turn_stats.unwrap(),
             auto_continue: agent.auto_continue.unwrap(),
+            supervisor: compile_supervisor_settings(agent.supervisor),
             show_merge_conflict_indicator: agent.show_merge_conflict_indicator.unwrap(),
             auto_generate_thread_titles: agent.auto_generate_thread_titles.unwrap(),
             tool_permissions: compile_tool_permissions(agent.tool_permissions),
             sandbox_permissions: compile_sandbox_permissions(agent.sandbox_permissions),
         }
+    }
+}
+
+fn compile_supervisor_settings(
+    content: Option<SupervisorSettingsContent>,
+) -> SupervisorSettings {
+    let defaults = SupervisorSettings::default();
+    let Some(content) = content else {
+        return defaults;
+    };
+
+    SupervisorSettings {
+        enabled: content.enabled.unwrap_or(defaults.enabled),
+        backend: content.backend.unwrap_or(defaults.backend),
+        model: content
+            .model
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
+        effort: content
+            .effort
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
+        cli_command: content
+            .cli_command
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(defaults.cli_command),
+        timeout_secs: content.timeout_secs.unwrap_or(defaults.timeout_secs).max(10),
+        rate_limit_cooldown_secs: content
+            .rate_limit_cooldown_secs
+            .unwrap_or(defaults.rate_limit_cooldown_secs)
+            .max(10),
+        allow_mcp_delegation: content
+            .allow_mcp_delegation
+            .unwrap_or(defaults.allow_mcp_delegation),
     }
 }
 

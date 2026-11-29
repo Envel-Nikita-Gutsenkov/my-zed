@@ -180,6 +180,10 @@ pub const AGENT_SKILLS_SETTINGS_PATH: &str = "agent.skills";
 /// UI.
 pub const AGENT_SANDBOX_SETTINGS_PATH: &str = "agent.sandbox_permissions";
 
+/// `OpenSettingsAt` path of the agent supervisor delegation page in the
+/// settings UI.
+pub const AGENT_SUPERVISOR_SETTINGS_PATH: &str = "agent.supervisor";
+
 #[derive(PartialEq, Clone, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenSettingsAtTarget {

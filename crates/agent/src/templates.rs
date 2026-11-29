@@ -66,6 +66,15 @@ pub struct SystemPromptTemplate<'a> {
     /// the model to create, keep updated, and stay within size limits for
     /// that file.
     pub todo_log: bool,
+    /// Whether Supervisor mode is enabled for this chat, allowing the agent to
+    /// delegate subtasks to an external CLI agent and/or connected MCP servers.
+    pub supervisor_mode: bool,
+    /// Human-readable label of the selected external delegation backend.
+    pub supervisor_backend_label: Option<String>,
+    /// Optional model configured for the external CLI agent.
+    pub supervisor_model: Option<String>,
+    /// Names of connected MCP servers available to the supervisor.
+    pub supervisor_mcp_servers: Vec<String>,
 }
 
 impl Template for SystemPromptTemplate<'_> {
@@ -114,6 +123,10 @@ mod tests {
             is_linux: false,
             is_windows: false,
             todo_log: false,
+            supervisor_mode: false,
+            supervisor_backend_label: None,
+            supervisor_model: None,
+            supervisor_mcp_servers: Vec::new(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -137,6 +150,10 @@ mod tests {
             is_linux: false,
             is_windows: false,
             todo_log: true,
+            supervisor_mode: false,
+            supervisor_backend_label: None,
+            supervisor_model: None,
+            supervisor_mcp_servers: Vec::new(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -169,6 +186,10 @@ mod tests {
             is_linux: false,
             is_windows: false,
             todo_log: false,
+            supervisor_mode: false,
+            supervisor_backend_label: None,
+            supervisor_model: None,
+            supervisor_mcp_servers: Vec::new(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -199,6 +220,10 @@ mod tests {
             is_linux: false,
             is_windows: false,
             todo_log: false,
+            supervisor_mode: false,
+            supervisor_backend_label: None,
+            supervisor_model: None,
+            supervisor_mcp_servers: Vec::new(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -233,6 +258,10 @@ mod tests {
             is_linux: false,
             is_windows: false,
             todo_log: false,
+            supervisor_mode: false,
+            supervisor_backend_label: None,
+            supervisor_model: None,
+            supervisor_mcp_servers: Vec::new(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -277,6 +306,10 @@ mod tests {
             is_linux: true,
             is_windows: false,
             todo_log: false,
+            supervisor_mode: false,
+            supervisor_backend_label: None,
+            supervisor_model: None,
+            supervisor_mcp_servers: Vec::new(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -311,6 +344,10 @@ mod tests {
             is_linux: false,
             is_windows: true,
             todo_log: false,
+            supervisor_mode: false,
+            supervisor_backend_label: None,
+            supervisor_model: None,
+            supervisor_mcp_servers: Vec::new(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -342,6 +379,10 @@ mod tests {
             is_linux: false,
             is_windows: false,
             todo_log: false,
+            supervisor_mode: false,
+            supervisor_backend_label: None,
+            supervisor_model: None,
+            supervisor_mcp_servers: Vec::new(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -365,6 +406,10 @@ mod tests {
             is_linux: false,
             is_windows: false,
             todo_log: false,
+            supervisor_mode: false,
+            supervisor_backend_label: None,
+            supervisor_model: None,
+            supervisor_mcp_servers: Vec::new(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -386,6 +431,10 @@ mod tests {
             is_linux: false,
             is_windows: false,
             todo_log: false,
+            supervisor_mode: false,
+            supervisor_backend_label: None,
+            supervisor_model: None,
+            supervisor_mcp_servers: Vec::new(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -405,11 +454,44 @@ mod tests {
             is_linux: false,
             is_windows: false,
             todo_log: false,
+            supervisor_mode: false,
+            supervisor_backend_label: None,
+            supervisor_model: None,
+            supervisor_mcp_servers: Vec::new(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
 
         assert!(!rendered.contains("The user has specified the following rules"));
         assert!(!rendered.contains("Rules title:"));
+    }
+
+    #[test]
+    fn test_system_prompt_supervisor_mode() {
+        let project = prompt_store::ProjectContext::default();
+        let template = SystemPromptTemplate {
+            project: &project,
+            available_tools: vec!["delegate_external_agent".into(), "read_file".into()],
+            model_name: Some("test-model".to_string()),
+            date: "2026-11-29".to_string(),
+            user_agents_md: None,
+            sandboxing: false,
+            is_linux: false,
+            is_windows: false,
+            todo_log: false,
+            supervisor_mode: true,
+            supervisor_backend_label: Some("Auto (agy CLI + MCP)".to_string()),
+            supervisor_model: Some("gemini-2.5-pro".to_string()),
+            supervisor_mcp_servers: vec!["github".to_string()],
+        };
+        let templates = Templates::new();
+        let rendered = template.render(&templates).unwrap();
+
+        assert!(rendered.contains("Supervisor Mode"));
+        assert!(rendered.contains("Auto (agy CLI + MCP)"));
+        assert!(rendered.contains("gemini-2.5-pro"));
+        assert!(rendered.contains("delegate_external_agent"));
+        assert!(rendered.contains("github"));
+        assert!(rendered.contains("Rate Limits & Graceful Fallback"));
     }
 }

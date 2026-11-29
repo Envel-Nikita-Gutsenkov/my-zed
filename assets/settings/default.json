@@ -1387,6 +1387,17 @@
     // each turn until it writes `ALL DONE` on its own line to signal that the
     // task is fully complete. A toggle for this also appears in the composer.
     "auto_continue": false,
+    // Supervisor mode: allows the agent to delegate subtasks (investigate, fix,
+    // implement) to an external CLI agent (e.g. `agy`) or connected MCP servers,
+    // inspect changed files, and fall back gracefully on rate limits.
+    "supervisor": {
+      "enabled": false,
+      "backend": "auto",
+      "cli_command": "agy",
+      "timeout_secs": 300,
+      "rate_limit_cooldown_secs": 300,
+      "allow_mcp_delegation": true,
+    },
     // When enabled, show voting thumbs for feedback on agent edits.
     "enable_feedback": true,
     "default_profile": "full",

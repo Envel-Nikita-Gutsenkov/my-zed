@@ -8,6 +8,7 @@ mod mcp_servers_page;
 mod sandbox_settings;
 mod skill_creator;
 mod skills_setup;
+mod supervisor_settings;
 mod tool_permissions_setup;
 mod voice_input;
 
@@ -36,6 +37,7 @@ pub(crate) use skills_setup::displayed_skills;
 pub(crate) use skills_setup::{DeletedSkill, render_skills_setup_page};
 #[cfg(test)]
 pub(crate) use skills_setup::{copy_skill_share_link, trash_skill};
+pub(crate) use supervisor_settings::render_supervisor_settings_page;
 pub(crate) use tool_permissions_setup::render_tool_permissions_setup_page;
 pub(crate) use voice_input::render_voice_input_page;
 

@@ -5824,6 +5824,7 @@ impl ThreadView {
                                     .child(self.render_voice_input_controls(cx))
                                     .when(!self.is_subagent(), |this| {
                                         this.child(self.render_auto_continue_toggle(cx))
+                                            .children(self.render_supervisor_control(cx))
                                     })
                                     .map(|this| match &self.config_options_view {
                                         Some(config_view) => this
@@ -7429,6 +7430,177 @@ impl ThreadView {
             });
             cx.notify();
         }
+    }
+
+    fn render_supervisor_control(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let native_thread = self.as_native_thread(cx)?;
+        let thread_read = native_thread.read(cx);
+        let enabled = thread_read.supervisor_enabled();
+        let backend = thread_read.supervisor_backend();
+        let current_model = thread_read.supervisor_model(cx);
+        let mcp_servers = thread_read.connected_mcp_server_ids(cx);
+        let settings = AgentSettings::get_global(cx).supervisor.clone();
+
+        let backend_name = match backend {
+            agent_settings::SupervisorBackend::Auto => {
+                format!("Auto ({} + MCP)", settings.cli_command)
+            }
+            agent_settings::SupervisorBackend::AntigravityCli => {
+                format!("{} CLI", settings.cli_command)
+            }
+            agent_settings::SupervisorBackend::McpOnly => "MCP Only".to_string(),
+        };
+
+        let tooltip_text = if enabled {
+            match &current_model {
+                Some(model) => format!(
+                    "Supervisor mode is on ({backend_name}, model: {model}). Click to configure or switch backend."
+                ),
+                None => format!(
+                    "Supervisor mode is on ({backend_name}). Click to configure or switch backend."
+                ),
+            }
+        } else {
+            "Enable Supervisor mode: delegate subtasks to Antigravity CLI or connected MCP servers with verification and quota fallback."
+                .to_string()
+        };
+
+        let trigger = IconButton::new("supervisor-toggle", IconName::Server)
+            .icon_size(IconSize::Small)
+            .icon_color(if enabled { Color::Accent } else { Color::Muted })
+            .toggle_state(enabled);
+
+        let weak_self = cx.weak_entity();
+        let weak_thread = native_thread.downgrade();
+
+        Some(
+            PopoverMenu::new("supervisor-menu")
+                .trigger_with_tooltip(trigger, Tooltip::text(tooltip_text))
+                .menu(move |window, cx| {
+                    let weak_self = weak_self.clone();
+                    let weak_thread = weak_thread.clone();
+                    let current_model = current_model.clone();
+                    let mcp_servers = mcp_servers.clone();
+                    let cli_command = settings.cli_command.clone();
+                    let settings_model = settings.model.clone();
+
+                    Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
+                        menu = menu.header("Supervisor Mode");
+                        let weak_thread_toggle = weak_thread.clone();
+                        let weak_self_toggle = weak_self.clone();
+                        menu = menu.toggleable_entry(
+                            "Enable Supervisor Delegation",
+                            enabled,
+                            IconPosition::End,
+                            None,
+                            move |_, cx| {
+                                let _ = weak_thread_toggle.update(cx, |thread, cx| {
+                                    thread.set_supervisor_enabled(!enabled, cx);
+                                });
+                                let _ = weak_self_toggle.update(cx, |_, cx| cx.notify());
+                            },
+                        );
+
+                        menu = menu.separator().header("External Backend");
+                        let backends = [
+                            (
+                                agent_settings::SupervisorBackend::Auto,
+                                format!("Auto ({cli_command} CLI + MCP)"),
+                            ),
+                            (
+                                agent_settings::SupervisorBackend::AntigravityCli,
+                                format!("Antigravity CLI ({cli_command})"),
+                            ),
+                            (
+                                agent_settings::SupervisorBackend::McpOnly,
+                                "MCP Servers Only".to_string(),
+                            ),
+                        ];
+                        for (candidate, label) in backends {
+                            let weak_thread_backend = weak_thread.clone();
+                            let weak_self_backend = weak_self.clone();
+                            menu = menu.toggleable_entry(
+                                label,
+                                backend == candidate,
+                                IconPosition::End,
+                                None,
+                                move |_, cx| {
+                                    let _ = weak_thread_backend.update(cx, |thread, cx| {
+                                        thread.set_supervisor_backend(candidate, cx);
+                                        if !thread.supervisor_enabled() {
+                                            thread.set_supervisor_enabled(true, cx);
+                                        }
+                                    });
+                                    let _ = weak_self_backend.update(cx, |_, cx| cx.notify());
+                                },
+                            );
+                        }
+
+                        if backend != agent_settings::SupervisorBackend::McpOnly {
+                            menu = menu.separator().header("External CLI Model");
+                            let is_default_model = current_model.is_none()
+                                || current_model.as_deref() == settings_model.as_deref();
+                            let default_label = match &settings_model {
+                                Some(model) => format!("Settings Default ({model})"),
+                                None => "CLI Default (authorized)".to_string(),
+                            };
+                            let weak_thread_default = weak_thread.clone();
+                            let weak_self_default = weak_self.clone();
+                            menu = menu.toggleable_entry(
+                                default_label,
+                                is_default_model,
+                                IconPosition::End,
+                                None,
+                                move |_, cx| {
+                                    let _ = weak_thread_default.update(cx, |thread, cx| {
+                                        thread.set_supervisor_model(None, cx);
+                                    });
+                                    let _ = weak_self_default.update(cx, |_, cx| cx.notify());
+                                },
+                            );
+
+                            if let Some(active_model) = &current_model
+                                && Some(active_model.as_str()) != settings_model.as_deref()
+                            {
+                                menu = menu.toggleable_entry(
+                                    format!("Chat Override ({active_model})"),
+                                    true,
+                                    IconPosition::End,
+                                    None,
+                                    |_, _| {},
+                                );
+                            }
+                        }
+
+                        menu = menu.separator().header("Connected MCP Servers");
+                        if mcp_servers.is_empty() {
+                            menu = menu.entry("No external MCP servers connected", None, |_, _| {});
+                        } else {
+                            for server in mcp_servers {
+                                menu = menu.entry(format!("MCP: {server}"), None, |_, _| {});
+                            }
+                        }
+
+                        menu = menu.separator().entry(
+                            "Supervisor Settings...",
+                            None,
+                            |window, cx| {
+                                window.dispatch_action(
+                                    Box::new(zed_actions::OpenSettingsAt {
+                                        path: zed_actions::AGENT_SUPERVISOR_SETTINGS_PATH
+                                            .to_string(),
+                                        target: None,
+                                    }),
+                                    cx,
+                                );
+                            },
+                        );
+
+                        menu
+                    }))
+                })
+                .into_any_element(),
+        )
     }
 
     fn render_auto_continue_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {

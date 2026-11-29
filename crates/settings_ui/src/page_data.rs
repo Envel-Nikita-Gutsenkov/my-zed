@@ -15,7 +15,8 @@ use crate::{
     pages::{
         open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
         render_llm_providers_page, render_mcp_servers_page, render_sandbox_settings_page,
-        render_skills_setup_page, render_tool_permissions_setup_page, render_voice_input_page,
+        render_skills_setup_page, render_supervisor_settings_page,
+        render_tool_permissions_setup_page, render_voice_input_page,
     },
 };
 
@@ -9306,6 +9307,29 @@ fn ai_page(cx: &App) -> SettingsPage {
                 in_json: true,
                 files: USER,
                 render: render_sandbox_settings_page,
+            }),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "Supervisor & External Delegation".into(),
+                r#type: Default::default(),
+                json_path: Some(zed_actions::AGENT_SUPERVISOR_SETTINGS_PATH),
+                description: Some(
+                    "Configure Supervisor mode for delegating subtasks to Antigravity CLI or MCP servers, choosing external models, and setting rate-limit cooldowns."
+                        .into(),
+                ),
+                search_aliases: &[
+                    "supervisor",
+                    "delegate",
+                    "external agent",
+                    "antigravity",
+                    "agy",
+                    "mcp",
+                    "rate limit",
+                    "cooldown",
+                    "model",
+                ],
+                in_json: true,
+                files: USER,
+                render: render_supervisor_settings_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "Tool Permissions".into(),

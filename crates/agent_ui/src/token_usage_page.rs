@@ -306,6 +306,10 @@ impl TokenUsagePage {
                 };
             }
 
+            if breakdown == BreakdownKind::Providers {
+                rows = merge_case_insensitive_providers(rows);
+            }
+
             rows.retain(|row| row.total() > 0);
             rows.sort_by(|a, b| b.total().cmp(&a.total()));
             rows.truncate(200);
@@ -415,19 +419,46 @@ impl TokenUsagePage {
                     .px_2()
                     .py_1()
                     .overflow_hidden()
-                    .children(self.buckets.iter().map(|bucket| {
+                    .children(self.buckets.iter().enumerate().map(|(index, bucket)| {
                         let total = bucket.total_tokens();
                         let height = if max == 0 {
                             1.
                         } else {
                             (total as f32 / max as f32 * 64.).max(1.)
                         };
-                        div()
+                        let timestamp = chrono::DateTime::from_timestamp(bucket.start, 0)
+                            .map(|utc| {
+                                utc.with_timezone(&chrono::Local)
+                                    .format("%Y-%m-%d %H:%M")
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| format!("Bucket #{}", index + 1));
+                        let details = format!(
+                            "{timestamp}\nTotal: {}\nInput: {}\nOutput: {}\nCache read: {}\nCache write: {}\nSaved: {}\nRequests: {}",
+                            format_tokens(total),
+                            format_tokens(bucket.input_tokens),
+                            format_tokens(bucket.output_tokens),
+                            format_tokens(bucket.cache_read_tokens),
+                            format_tokens(bucket.cache_write_tokens),
+                            format_tokens(bucket.saved_tokens),
+                            bucket.requests,
+                        );
+                        h_flex()
+                            .id(("timeline-bucket", index))
                             .flex_1()
+                            .h_full()
                             .min_w(px(1.))
-                            .h(px(height))
+                            .items_end()
                             .rounded_t_sm()
-                            .bg(cx.theme().colors().text_accent)
+                            .hover(|style| style.bg(cx.theme().colors().element_hover))
+                            .tooltip(Tooltip::text(details))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(height))
+                                    .rounded_t_sm()
+                                    .bg(cx.theme().colors().text_accent),
+                            )
                     })),
             )
             .child(
@@ -793,5 +824,67 @@ impl Item for TokenUsagePage {
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
         f(*event)
+    }
+}
+
+fn merge_case_insensitive_providers(rows: Vec<DisplayRow>) -> Vec<DisplayRow> {
+    let mut merged: collections::HashMap<String, DisplayRow> = collections::HashMap::default();
+    for row in rows {
+        let key = row.label.to_lowercase();
+        match merged.get_mut(&key) {
+            Some(existing) => {
+                // Prefer a display-cased label (e.g. "OpenCode") over all-lowercase ("opencode").
+                let existing_has_upper = existing.label.chars().any(|c| c.is_uppercase());
+                let new_has_upper = row.label.chars().any(|c| c.is_uppercase());
+                if !existing_has_upper && new_has_upper {
+                    existing.label = row.label.clone();
+                }
+                existing.requests = existing.requests.saturating_add(row.requests);
+                existing.input = existing.input.saturating_add(row.input);
+                existing.output = existing.output.saturating_add(row.output);
+                existing.cache_read = existing.cache_read.saturating_add(row.cache_read);
+                existing.cache_write = existing.cache_write.saturating_add(row.cache_write);
+                existing.saved = existing.saved.saturating_add(row.saved);
+            }
+            None => {
+                merged.insert(key, row);
+            }
+        }
+    }
+    merged.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_merge_case_insensitive_providers() {
+        let rows = vec![
+            DisplayRow {
+                label: "opencode".into(),
+                requests: 70,
+                input: 100,
+                output: 20,
+                cache_read: 500,
+                cache_write: 10,
+                saved: 30,
+            },
+            DisplayRow {
+                label: "OpenCode".into(),
+                requests: 4513,
+                input: 1000,
+                output: 200,
+                cache_read: 5000,
+                cache_write: 100,
+                saved: 300,
+            },
+        ];
+        let merged = merge_case_insensitive_providers(rows);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].label.as_ref(), "OpenCode");
+        assert_eq!(merged[0].requests, 4583);
+        assert_eq!(merged[0].input, 1100);
+        assert_eq!(merged[0].cache_read, 5500);
     }
 }
