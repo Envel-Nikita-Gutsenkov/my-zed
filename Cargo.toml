@@ -1080,14 +1080,17 @@ scratch = { path = "tooling/corgi/patches/scratch" }
 split-debuginfo = "unpacked"
 incremental = true
 codegen-units = 16
-debug = "limited"
+# No debug info in the default dev profile: it is the single largest consumer of
+# disk (tens of GiB) and slows every link. Use `--profile dbg` when a real
+# backtrace with symbols is needed.
+debug = false
 
 # mirror configuration for crates compiled for the build platform
 # (without this cargo will compile ~400 crates twice)
 [profile.dev.build-override]
 codegen-units = 16
 split-debuginfo = "unpacked"
-debug = "limited"
+debug = false
 
 # "debug" is a reserved profile name.
 [profile.dbg]
@@ -1159,9 +1162,14 @@ ui_input = { codegen-units = 1 }
 zed_actions = { codegen-units = 1 }
 
 [profile.release]
-debug = "limited"
+# Shipped binaries are stripped: this fork has no use for symbolication and
+# keeping line tables costs several GiB of disk and minutes of link time.
+debug = false
+strip = "debuginfo"
 lto = "thin"
-codegen-units = 1
+# Thin LTO over 16 codegen units builds several times faster than over a single
+# unit with only a small runtime cost.
+codegen-units = 16
 
 [profile.release.package]
 zed = { codegen-units = 16 }

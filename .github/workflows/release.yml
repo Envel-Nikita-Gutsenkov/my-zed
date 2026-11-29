@@ -34,8 +34,11 @@ on:
       - "v*"
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # One global group: a new release supersedes any older in-flight one. Per-ref
+  # groups let several tag builds run at once, where they compete for the same
+  # disk and runners and usually fail.
+  group: release
+  cancel-in-progress: true
 
 permissions:
   contents: write

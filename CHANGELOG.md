@@ -4,6 +4,19 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.21
+
+### Build
+
+- Development builds no longer emit debug info. It was the single largest
+  consumer of disk in `target/` and slowed every link noticeably. Use
+  `cargo build --profile dbg` when symbols are needed.
+- Release builds are stripped and use thin LTO across 16 codegen units, which
+  builds several times faster than a single unit. Shipped binaries are also
+  smaller.
+- A newly started release now cancels older in-flight release runs instead of
+  competing with them for disk and runners.
+
 ## 1.31.0-my.20
 
 ### Agent
