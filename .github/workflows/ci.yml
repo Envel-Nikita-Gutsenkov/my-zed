@@ -35,6 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       # The system packages that `script/linux` installs. Keep this list in sync
       # with that script; it keys the apt cache so packages are only downloaded
       # on a cache miss while `script/linux` stays the source of truth.

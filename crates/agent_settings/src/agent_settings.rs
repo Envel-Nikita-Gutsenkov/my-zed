@@ -297,6 +297,8 @@ pub struct SupervisorSettings {
     pub timeout_secs: u64,
     pub rate_limit_cooldown_secs: u64,
     pub allow_mcp_delegation: bool,
+    pub auto_fallback: bool,
+    pub fallback_clis: Vec<String>,
 }
 
 impl Default for SupervisorSettings {
@@ -310,6 +312,8 @@ impl Default for SupervisorSettings {
             timeout_secs: 300,
             rate_limit_cooldown_secs: 300,
             allow_mcp_delegation: true,
+            auto_fallback: true,
+            fallback_clis: vec!["opencode".to_string(), "commandcode".to_string()],
         }
     }
 }
@@ -1004,9 +1008,7 @@ impl Settings for AgentSettings {
     }
 }
 
-fn compile_supervisor_settings(
-    content: Option<SupervisorSettingsContent>,
-) -> SupervisorSettings {
+fn compile_supervisor_settings(content: Option<SupervisorSettingsContent>) -> SupervisorSettings {
     let defaults = SupervisorSettings::default();
     let Some(content) = content else {
         return defaults;
@@ -1028,7 +1030,10 @@ fn compile_supervisor_settings(
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or(defaults.cli_command),
-        timeout_secs: content.timeout_secs.unwrap_or(defaults.timeout_secs).max(10),
+        timeout_secs: content
+            .timeout_secs
+            .unwrap_or(defaults.timeout_secs)
+            .max(10),
         rate_limit_cooldown_secs: content
             .rate_limit_cooldown_secs
             .unwrap_or(defaults.rate_limit_cooldown_secs)
@@ -1036,6 +1041,16 @@ fn compile_supervisor_settings(
         allow_mcp_delegation: content
             .allow_mcp_delegation
             .unwrap_or(defaults.allow_mcp_delegation),
+        auto_fallback: content.auto_fallback.unwrap_or(defaults.auto_fallback),
+        fallback_clis: content
+            .fallback_clis
+            .map(|list| {
+                list.into_iter()
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            })
+            .unwrap_or(defaults.fallback_clis),
     }
 }
 

@@ -7437,16 +7437,22 @@ impl ThreadView {
         let thread_read = native_thread.read(cx);
         let enabled = thread_read.supervisor_enabled();
         let backend = thread_read.supervisor_backend();
+        let active_cli = thread_read.supervisor_cli(cx);
         let current_model = thread_read.supervisor_model(cx);
         let mcp_servers = thread_read.connected_mcp_server_ids(cx);
         let settings = AgentSettings::get_global(cx).supervisor.clone();
+        let installed_clis: Vec<_> = agent::detect_installed_clis()
+            .into_iter()
+            .filter(|cli| cli.available)
+            .collect();
+        let cached_models = agent::cached_cli_models(&active_cli);
 
         let backend_name = match backend {
             agent_settings::SupervisorBackend::Auto => {
-                format!("Auto ({} + MCP)", settings.cli_command)
+                format!("Auto ({active_cli} + MCP)")
             }
             agent_settings::SupervisorBackend::AntigravityCli => {
-                format!("{} CLI", settings.cli_command)
+                format!("{active_cli} CLI")
             }
             agent_settings::SupervisorBackend::McpOnly => "MCP Only".to_string(),
         };
@@ -7454,14 +7460,14 @@ impl ThreadView {
         let tooltip_text = if enabled {
             match &current_model {
                 Some(model) => format!(
-                    "Supervisor mode is on ({backend_name}, model: {model}). Click to configure or switch backend."
+                    "Supervisor mode is on ({backend_name}, model: {model}). Click to switch CLI, model, or backend."
                 ),
                 None => format!(
-                    "Supervisor mode is on ({backend_name}). Click to configure or switch backend."
+                    "Supervisor mode is on ({backend_name}). Click to switch CLI, model, or backend."
                 ),
             }
         } else {
-            "Enable Supervisor mode: delegate subtasks to Antigravity CLI or connected MCP servers with verification and quota fallback."
+            "Enable Supervisor mode: delegate subtasks to installed CLIs (agy, opencode, commandcode) or MCP servers with auto-fallback."
                 .to_string()
         };
 
@@ -7479,125 +7485,210 @@ impl ThreadView {
                 .menu(move |window, cx| {
                     let weak_self = weak_self.clone();
                     let weak_thread = weak_thread.clone();
+                    let active_cli = active_cli.clone();
                     let current_model = current_model.clone();
                     let mcp_servers = mcp_servers.clone();
-                    let cli_command = settings.cli_command.clone();
+                    let installed_clis = installed_clis.clone();
+                    let cached_models = cached_models.clone();
                     let settings_model = settings.model.clone();
+                    let auto_fallback = settings.auto_fallback;
+                    let fallback_clis = settings.fallback_clis.clone();
 
-                    Some(ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
-                        menu = menu.header("Supervisor Mode");
-                        let weak_thread_toggle = weak_thread.clone();
-                        let weak_self_toggle = weak_self.clone();
-                        menu = menu.toggleable_entry(
-                            "Enable Supervisor Delegation",
-                            enabled,
-                            IconPosition::End,
-                            None,
-                            move |_, cx| {
-                                let _ = weak_thread_toggle.update(cx, |thread, cx| {
-                                    thread.set_supervisor_enabled(!enabled, cx);
-                                });
-                                let _ = weak_self_toggle.update(cx, |_, cx| cx.notify());
-                            },
-                        );
-
-                        menu = menu.separator().header("External Backend");
-                        let backends = [
-                            (
-                                agent_settings::SupervisorBackend::Auto,
-                                format!("Auto ({cli_command} CLI + MCP)"),
-                            ),
-                            (
-                                agent_settings::SupervisorBackend::AntigravityCli,
-                                format!("Antigravity CLI ({cli_command})"),
-                            ),
-                            (
-                                agent_settings::SupervisorBackend::McpOnly,
-                                "MCP Servers Only".to_string(),
-                            ),
-                        ];
-                        for (candidate, label) in backends {
-                            let weak_thread_backend = weak_thread.clone();
-                            let weak_self_backend = weak_self.clone();
+                    Some(ContextMenu::build(
+                        window,
+                        cx,
+                        move |mut menu, _window, _cx| {
+                            menu = menu.header("Supervisor Mode");
+                            let weak_thread_toggle = weak_thread.clone();
+                            let weak_self_toggle = weak_self.clone();
                             menu = menu.toggleable_entry(
-                                label,
-                                backend == candidate,
+                                "Enable Supervisor Delegation",
+                                enabled,
                                 IconPosition::End,
                                 None,
                                 move |_, cx| {
-                                    let _ = weak_thread_backend.update(cx, |thread, cx| {
-                                        thread.set_supervisor_backend(candidate, cx);
-                                        if !thread.supervisor_enabled() {
-                                            thread.set_supervisor_enabled(true, cx);
-                                        }
+                                    let _ = weak_thread_toggle.update(cx, |thread, cx| {
+                                        thread.set_supervisor_enabled(!enabled, cx);
                                     });
-                                    let _ = weak_self_backend.update(cx, |_, cx| cx.notify());
-                                },
-                            );
-                        }
-
-                        if backend != agent_settings::SupervisorBackend::McpOnly {
-                            menu = menu.separator().header("External CLI Model");
-                            let is_default_model = current_model.is_none()
-                                || current_model.as_deref() == settings_model.as_deref();
-                            let default_label = match &settings_model {
-                                Some(model) => format!("Settings Default ({model})"),
-                                None => "CLI Default (authorized)".to_string(),
-                            };
-                            let weak_thread_default = weak_thread.clone();
-                            let weak_self_default = weak_self.clone();
-                            menu = menu.toggleable_entry(
-                                default_label,
-                                is_default_model,
-                                IconPosition::End,
-                                None,
-                                move |_, cx| {
-                                    let _ = weak_thread_default.update(cx, |thread, cx| {
-                                        thread.set_supervisor_model(None, cx);
-                                    });
-                                    let _ = weak_self_default.update(cx, |_, cx| cx.notify());
+                                    let _ = weak_self_toggle.update(cx, |_, cx| cx.notify());
                                 },
                             );
 
-                            if let Some(active_model) = &current_model
-                                && Some(active_model.as_str()) != settings_model.as_deref()
-                            {
+                            menu = menu.separator().header("External Backend");
+                            let backends = [
+                                (
+                                    agent_settings::SupervisorBackend::Auto,
+                                    format!("Auto ({active_cli} CLI + MCP)"),
+                                ),
+                                (
+                                    agent_settings::SupervisorBackend::AntigravityCli,
+                                    format!("External CLI Only ({active_cli})"),
+                                ),
+                                (
+                                    agent_settings::SupervisorBackend::McpOnly,
+                                    "MCP Servers Only".to_string(),
+                                ),
+                            ];
+                            for (candidate, label) in backends {
+                                let weak_thread_backend = weak_thread.clone();
+                                let weak_self_backend = weak_self.clone();
                                 menu = menu.toggleable_entry(
-                                    format!("Chat Override ({active_model})"),
-                                    true,
+                                    label,
+                                    backend == candidate,
                                     IconPosition::End,
+                                    None,
+                                    move |_, cx| {
+                                        let _ = weak_thread_backend.update(cx, |thread, cx| {
+                                            thread.set_supervisor_backend(candidate, cx);
+                                            if !thread.supervisor_enabled() {
+                                                thread.set_supervisor_enabled(true, cx);
+                                            }
+                                        });
+                                        let _ = weak_self_backend.update(cx, |_, cx| cx.notify());
+                                    },
+                                );
+                            }
+
+                            if backend != agent_settings::SupervisorBackend::McpOnly {
+                                menu = menu.separator().header("Primary CLI (Detected)");
+                                if installed_clis.is_empty() {
+                                    menu = menu.entry(
+                                        "No external CLIs found on PATH",
+                                        None,
+                                        |_, _| {},
+                                    );
+                                } else {
+                                    for cli in &installed_clis {
+                                        let is_active =
+                                            cli.command == active_cli || cli.id == active_cli;
+                                        let cmd = cli.command.clone();
+                                        let weak_thread_cli = weak_thread.clone();
+                                        let weak_self_cli = weak_self.clone();
+                                        menu = menu.toggleable_entry(
+                                            cli.display_name,
+                                            is_active,
+                                            IconPosition::End,
+                                            None,
+                                            move |_, cx| {
+                                                let next = cmd.clone();
+                                                let _ = weak_thread_cli.update(cx, |thread, cx| {
+                                                    thread.set_supervisor_cli(Some(next), cx);
+                                                    thread.set_supervisor_model(None, cx);
+                                                    if !thread.supervisor_enabled() {
+                                                        thread.set_supervisor_enabled(true, cx);
+                                                    }
+                                                });
+                                                let _ =
+                                                    weak_self_cli.update(cx, |_, cx| cx.notify());
+                                            },
+                                        );
+                                    }
+                                }
+
+                                let fallback_summary = if !auto_fallback {
+                                    "Fallback: Disabled".to_string()
+                                } else if fallback_clis.is_empty() {
+                                    "Fallback: None configured".to_string()
+                                } else {
+                                    format!("Fallback: {}", fallback_clis.join(" -> "))
+                                };
+                                menu = menu.entry(fallback_summary, None, |_, _| {});
+
+                                menu = menu.separator().header("External CLI Model");
+                                let is_default_model = current_model.is_none()
+                                    || current_model.as_deref() == settings_model.as_deref();
+                                let default_label = match &settings_model {
+                                    Some(model) => format!("Settings Default ({model})"),
+                                    None => "CLI Default (authorized)".to_string(),
+                                };
+                                let weak_thread_default = weak_thread.clone();
+                                let weak_self_default = weak_self.clone();
+                                menu = menu.toggleable_entry(
+                                    default_label,
+                                    is_default_model,
+                                    IconPosition::End,
+                                    None,
+                                    move |_, cx| {
+                                        let _ = weak_thread_default.update(cx, |thread, cx| {
+                                            thread.set_supervisor_model(None, cx);
+                                        });
+                                        let _ = weak_self_default.update(cx, |_, cx| cx.notify());
+                                    },
+                                );
+
+                                for model_id in cached_models.iter().take(15) {
+                                    let is_selected =
+                                        current_model.as_deref() == Some(model_id.as_str());
+                                    let model_for_entry = model_id.clone();
+                                    let weak_thread_model = weak_thread.clone();
+                                    let weak_self_model = weak_self.clone();
+                                    menu = menu.toggleable_entry(
+                                        model_id.clone(),
+                                        is_selected,
+                                        IconPosition::End,
+                                        None,
+                                        move |_, cx| {
+                                            let next = model_for_entry.clone();
+                                            let _ = weak_thread_model.update(cx, |thread, cx| {
+                                                thread.set_supervisor_model(Some(next), cx);
+                                            });
+                                            let _ = weak_self_model.update(cx, |_, cx| cx.notify());
+                                        },
+                                    );
+                                }
+
+                                let cli_for_detect = active_cli.clone();
+                                let weak_self_detect = weak_self.clone();
+                                menu = menu.entry(
+                                    format!("Detect Models for {active_cli}..."),
+                                    None,
+                                    move |_, cx| {
+                                        let cli_cmd = cli_for_detect.clone();
+                                        let weak_self_done = weak_self_detect.clone();
+                                        cx.spawn(async move |cx| {
+                                            cx.background_executor()
+                                                .spawn(async move {
+                                                    let _ = agent::refresh_cli_models(&cli_cmd);
+                                                })
+                                                .await;
+                                            let _ = weak_self_done.update(cx, |_, cx| cx.notify());
+                                        })
+                                        .detach();
+                                    },
+                                );
+                            }
+
+                            menu = menu.separator().header("Connected MCP Servers");
+                            if mcp_servers.is_empty() {
+                                menu = menu.entry(
+                                    "No external MCP servers connected",
                                     None,
                                     |_, _| {},
                                 );
+                            } else {
+                                for server in mcp_servers {
+                                    menu = menu.entry(format!("MCP: {server}"), None, |_, _| {});
+                                }
                             }
-                        }
 
-                        menu = menu.separator().header("Connected MCP Servers");
-                        if mcp_servers.is_empty() {
-                            menu = menu.entry("No external MCP servers connected", None, |_, _| {});
-                        } else {
-                            for server in mcp_servers {
-                                menu = menu.entry(format!("MCP: {server}"), None, |_, _| {});
-                            }
-                        }
+                            menu = menu.separator().entry(
+                                "Supervisor Settings...",
+                                None,
+                                |window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(zed_actions::OpenSettingsAt {
+                                            path: zed_actions::AGENT_SUPERVISOR_SETTINGS_PATH
+                                                .to_string(),
+                                            target: None,
+                                        }),
+                                        cx,
+                                    );
+                                },
+                            );
 
-                        menu = menu.separator().entry(
-                            "Supervisor Settings...",
-                            None,
-                            |window, cx| {
-                                window.dispatch_action(
-                                    Box::new(zed_actions::OpenSettingsAt {
-                                        path: zed_actions::AGENT_SUPERVISOR_SETTINGS_PATH
-                                            .to_string(),
-                                        target: None,
-                                    }),
-                                    cx,
-                                );
-                            },
-                        );
-
-                        menu
-                    }))
+                            menu
+                        },
+                    ))
                 })
                 .into_any_element(),
         )

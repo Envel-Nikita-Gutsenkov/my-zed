@@ -1,12 +1,11 @@
 use crate::{
     ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
-    CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
-    DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
-    GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool,
-    DelegateExternalAgentTool, ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool,
-    SpawnAgentTool, SupervisorRuntimeState,
-    SystemPromptTemplate, Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool,
-    WriteFileTool, decide_permission_from_settings,
+    CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DelegateExternalAgentTool,
+    DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool,
+    GetCodeActionsTool, GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool,
+    MovePathTool, ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SpawnAgentTool,
+    SupervisorRuntimeState, SystemPromptTemplate, Template, Templates, TerminalTool,
+    ToolPermissionDecision, WebSearchTool, WriteFileTool, decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
 use action_log::ActionLog;
@@ -2273,6 +2272,22 @@ impl Thread {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         self.supervisor_runtime_state.lock().model_override = normalized;
+        cx.notify();
+    }
+
+    pub fn supervisor_cli(&self, cx: &App) -> String {
+        self.supervisor_runtime_state
+            .lock()
+            .cli_override
+            .clone()
+            .unwrap_or_else(|| AgentSettings::get_global(cx).supervisor.cli_command.clone())
+    }
+
+    pub fn set_supervisor_cli(&mut self, cli: Option<String>, cx: &mut Context<Self>) {
+        let normalized = cli
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.supervisor_runtime_state.lock().cli_override = normalized;
         cx.notify();
     }
 
@@ -5478,7 +5493,9 @@ impl Thread {
         let mut duplicate_tool_names = HashSet::default();
         let supervisor_allows_mcp = self.supervisor_enabled
             && self.supervisor_backend != SupervisorBackend::AntigravityCli
-            && AgentSettings::get_global(cx).supervisor.allow_mcp_delegation;
+            && AgentSettings::get_global(cx)
+                .supervisor
+                .allow_mcp_delegation;
         for (server_id, server_tools) in self.context_server_registry.read(cx).servers() {
             // The per-thread globe toggle is the single authority over the
             // browser server's tools: enabling it in a chat grants access
@@ -5648,20 +5665,24 @@ impl Thread {
 
         let user_agents_md = UserAgentsMd::global(cx).and_then(|s| s.content().cloned());
         let supervisor_settings = &AgentSettings::get_global(cx).supervisor;
-        let supervisor_backend_label = self.supervisor_enabled.then(|| match self.supervisor_backend {
-            SupervisorBackend::Auto => format!("Auto ({} CLI + MCP)", supervisor_settings.cli_command),
-            SupervisorBackend::AntigravityCli => {
-                format!("External CLI ({})", supervisor_settings.cli_command)
-            }
-            SupervisorBackend::McpOnly => "MCP Servers Only".to_string(),
-        });
-        let supervisor_model = if self.supervisor_enabled
-            && self.supervisor_backend != SupervisorBackend::McpOnly
-        {
-            self.supervisor_model(cx)
-        } else {
-            None
-        };
+        let active_cli = self.supervisor_cli(cx);
+        let supervisor_backend_label =
+            self.supervisor_enabled
+                .then(|| match self.supervisor_backend {
+                    SupervisorBackend::Auto => {
+                        format!("Auto ({active_cli} CLI + MCP)")
+                    }
+                    SupervisorBackend::AntigravityCli => {
+                        format!("External CLI ({active_cli})")
+                    }
+                    SupervisorBackend::McpOnly => "MCP Servers Only".to_string(),
+                });
+        let supervisor_model =
+            if self.supervisor_enabled && self.supervisor_backend != SupervisorBackend::McpOnly {
+                self.supervisor_model(cx)
+            } else {
+                None
+            };
         let supervisor_mcp_servers = if self.supervisor_enabled
             && self.supervisor_backend != SupervisorBackend::AntigravityCli
             && supervisor_settings.allow_mcp_delegation

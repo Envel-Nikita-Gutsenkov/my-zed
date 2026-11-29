@@ -1400,6 +1400,8 @@
       "timeout_secs": 300,
       "rate_limit_cooldown_secs": 300,
       "allow_mcp_delegation": true,
+      "auto_fallback": true,
+      "fallback_clis": ["opencode", "commandcode"],
     },
     // When enabled, show voting thumbs for feedback on agent edits.
     "enable_feedback": true,

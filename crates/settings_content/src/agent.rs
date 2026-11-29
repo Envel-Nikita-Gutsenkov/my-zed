@@ -266,6 +266,15 @@ pub struct SupervisorSettingsContent {
     ///
     /// Default: true
     pub allow_mcp_delegation: Option<bool>,
+    /// Whether to automatically fall back to the next configured/installed
+    /// CLI agent when the primary CLI hits rate limits, auth errors, or is unavailable.
+    ///
+    /// Default: true
+    pub auto_fallback: Option<bool>,
+    /// Ordered list of fallback CLI commands tried when `auto_fallback` is enabled.
+    ///
+    /// Default: ["opencode", "commandcode"]
+    pub fallback_clis: Option<Vec<String>>,
 }
 
 /// Fine-grained token-saving controls applied when building a model request.

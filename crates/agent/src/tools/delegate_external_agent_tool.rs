@@ -8,11 +8,11 @@ use project::Project;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use crate::{AgentTool, ToolCallEventStream, ToolInput};
@@ -20,35 +20,226 @@ use crate::{AgentTool, ToolCallEventStream, ToolInput};
 const DEFAULT_MAX_TIMEOUT_SECS: u64 = 900;
 const MAX_OUTPUT_CHARS: usize = 32_000;
 
+static CLI_MODELS_CACHE: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Well-known external agent CLIs that can be auto-detected on PATH or in standard user bin directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedExternalCli {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub command: String,
+    pub available: bool,
+    pub resolved_path: Option<PathBuf>,
+}
+
+const KNOWN_EXTERNAL_CLIS: &[(&str, &str, &[&str])] = &[
+    ("agy", "Antigravity CLI (agy)", &["agy"]),
+    ("opencode", "OpenCode CLI (opencode)", &["opencode"]),
+    (
+        "commandcode",
+        "Command Code CLI (commandcode)",
+        &["commandcode", "command-code"],
+    ),
+    ("claude", "Claude Code CLI (claude)", &["claude"]),
+    ("codex", "Codex CLI (codex)", &["codex"]),
+    ("gemini", "Gemini CLI (gemini)", &["gemini"]),
+];
+
+fn extra_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".npm-global/bin"));
+        dirs.push(home.join(".cargo/bin"));
+        dirs.push(home.join("bin"));
+    }
+    dirs
+}
+
+/// Resolves a CLI command name or path, checking `PATH` and common user bin directories.
+pub fn resolve_cli_executable(command: &str) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let as_path = Path::new(trimmed);
+    if as_path.is_absolute() || trimmed.contains(std::path::MAIN_SEPARATOR) {
+        return as_path.is_file().then(|| as_path.to_path_buf());
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for dir in extra_bin_dirs() {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Detects installed external agent CLIs on the current machine.
+pub fn detect_installed_clis() -> Vec<DetectedExternalCli> {
+    KNOWN_EXTERNAL_CLIS
+        .iter()
+        .map(|(id, display_name, aliases)| {
+            let resolved = aliases
+                .iter()
+                .find_map(|alias| resolve_cli_executable(alias).map(|path| (*alias, path)));
+            match resolved {
+                Some((alias, path)) => DetectedExternalCli {
+                    id,
+                    display_name,
+                    command: alias.to_string(),
+                    available: true,
+                    resolved_path: Some(path),
+                },
+                None => DetectedExternalCli {
+                    id,
+                    display_name,
+                    command: (*id).to_string(),
+                    available: false,
+                    resolved_path: None,
+                },
+            }
+        })
+        .collect()
+}
+
+/// Returns cached models for a CLI command, if previously fetched.
+pub fn cached_cli_models(cli_command: &str) -> Vec<String> {
+    let key = cli_binary_name(cli_command);
+    CLI_MODELS_CACHE
+        .lock()
+        .get(&key)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Queries the given CLI for its available models (e.g. `agy models`, `opencode models`),
+/// caches the result, and returns the discovered model IDs.
+pub fn refresh_cli_models(cli_command: &str) -> Vec<String> {
+    let binary = cli_binary_name(cli_command);
+    let Some(executable) = resolve_cli_executable(cli_command) else {
+        return Vec::new();
+    };
+
+    let subcommand = match binary.as_str() {
+        "agy" | "opencode" => Some("models"),
+        _ => None,
+    };
+    let Some(subcommand) = subcommand else {
+        return Vec::new();
+    };
+
+    let mut cmd = util::command::new_std_command(&executable);
+    cmd.arg(subcommand)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let Ok(mut child) = cmd.spawn() else {
+        return Vec::new();
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Vec::new();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return Vec::new(),
+        }
+    }
+
+    let mut stdout_buf = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_end(&mut stdout_buf);
+    }
+    let stdout = String::from_utf8_lossy(&stdout_buf);
+    let models = parse_models_list(&stdout);
+    if !models.is_empty() {
+        CLI_MODELS_CACHE.lock().insert(binary, models.clone());
+    }
+    models
+}
+
+fn parse_models_list(stdout: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("ERROR")
+            || trimmed.starts_with("WARN")
+            || trimmed.starts_with("INFO")
+            || trimmed.starts_with("Available")
+            || trimmed.starts_with("Usage")
+            || trimmed.starts_with('#')
+            || trimmed.contains(' ')
+        {
+            continue;
+        }
+        if !models.iter().any(|existing| existing == trimmed) {
+            models.push(trimmed.to_string());
+        }
+    }
+    models
+}
+
+fn cli_binary_name(cli_command: &str) -> String {
+    Path::new(cli_command.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(cli_command.trim())
+        .to_string()
+}
+
 /// Shared per-thread runtime state for Supervisor external-agent delegation.
 #[derive(Debug, Default)]
 pub struct SupervisorRuntimeState {
+    pub cli_override: Option<String>,
     pub model_override: Option<String>,
-    pub cooldown_until: Option<Instant>,
-    pub cooldown_reason: Option<String>,
+    pub cooldowns: HashMap<String, (Instant, String)>,
 }
 
 impl SupervisorRuntimeState {
-    /// Returns remaining cooldown seconds if the external CLI is currently in rate-limit cooldown.
-    pub fn active_cooldown(&mut self, now: Instant) -> Option<(u64, String)> {
-        let until = self.cooldown_until?;
+    /// Returns remaining cooldown seconds if the given CLI is currently in rate-limit cooldown.
+    pub fn active_cooldown(&mut self, cli_command: &str, now: Instant) -> Option<(u64, String)> {
+        let key = cli_binary_name(cli_command);
+        let (until, reason) = self.cooldowns.get(&key)?.clone();
         if now < until {
             let remaining = (until - now).as_secs().max(1);
-            let reason = self
-                .cooldown_reason
-                .clone()
-                .unwrap_or_else(|| "Rate limit or quota reached".to_string());
             Some((remaining, reason))
         } else {
-            self.cooldown_until = None;
-            self.cooldown_reason = None;
+            self.cooldowns.remove(&key);
             None
         }
     }
 
-    pub fn record_rate_limit(&mut self, now: Instant, cooldown_secs: u64, reason: String) {
-        self.cooldown_until = Some(now + Duration::from_secs(cooldown_secs.max(10)));
-        self.cooldown_reason = Some(reason);
+    pub fn record_rate_limit(
+        &mut self,
+        cli_command: &str,
+        now: Instant,
+        cooldown_secs: u64,
+        reason: String,
+    ) {
+        let key = cli_binary_name(cli_command);
+        self.cooldowns.insert(
+            key,
+            (now + Duration::from_secs(cooldown_secs.max(10)), reason),
+        );
     }
 }
 
@@ -140,6 +331,8 @@ pub struct DelegateExternalAgentOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_diff_stat: Option<String>,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempted_clis: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_guidance: Option<String>,
 }
@@ -147,7 +340,9 @@ pub struct DelegateExternalAgentOutput {
 impl From<DelegateExternalAgentOutput> for LanguageModelToolResultContent {
     fn from(output: DelegateExternalAgentOutput) -> Self {
         serde_json::to_string(&output)
-            .unwrap_or_else(|error| format!("Failed to serialize delegate_external_agent output: {error}"))
+            .unwrap_or_else(|error| {
+                format!("Failed to serialize delegate_external_agent output: {error}")
+            })
             .into()
     }
 }
@@ -158,7 +353,10 @@ pub struct DelegateExternalAgentTool {
 }
 
 impl DelegateExternalAgentTool {
-    pub fn new(project: Entity<Project>, runtime_state: Arc<Mutex<SupervisorRuntimeState>>) -> Self {
+    pub fn new(
+        project: Entity<Project>,
+        runtime_state: Arc<Mutex<SupervisorRuntimeState>>,
+    ) -> Self {
         Self {
             project,
             runtime_state,
@@ -220,12 +418,18 @@ impl AgentTool for DelegateExternalAgentTool {
                 changed_files: Vec::new(),
                 git_diff_stat: None,
                 output: format!("Invalid tool input: {error}"),
+                attempted_clis: Vec::new(),
                 fallback_guidance: Some(
                     "Fix the tool arguments or complete the task with native tools.".to_string(),
                 ),
             })?;
 
-            let cli_command = supervisor_settings.cli_command.clone();
+            let primary_cli = runtime_state
+                .lock()
+                .cli_override
+                .clone()
+                .unwrap_or_else(|| supervisor_settings.cli_command.clone());
+
             let model = input
                 .model
                 .as_deref()
@@ -235,30 +439,10 @@ impl AgentTool for DelegateExternalAgentTool {
                 .or_else(|| runtime_state.lock().model_override.clone())
                 .or_else(|| supervisor_settings.model.clone());
 
-            if let Some((remaining_secs, reason)) = runtime_state.lock().active_cooldown(Instant::now()) {
-                return Err(DelegateExternalAgentOutput {
-                    status: ExternalAgentStatus::RateLimited,
-                    cli_command,
-                    model,
-                    session_id: input.session_id,
-                    exit_code: None,
-                    retry_after_secs: Some(remaining_secs),
-                    changed_files: Vec::new(),
-                    git_diff_stat: None,
-                    output: format!(
-                        "External agent is in rate-limit cooldown ({remaining_secs}s remaining): {reason}"
-                    ),
-                    fallback_guidance: Some(
-                        "Do not retry the external agent during cooldown. Complete the task yourself using native tools."
-                            .to_string(),
-                    ),
-                });
-            }
-
             let Some(work_dir) = working_dir else {
                 return Err(DelegateExternalAgentOutput {
                     status: ExternalAgentStatus::Unavailable,
-                    cli_command,
+                    cli_command: primary_cli,
                     model,
                     session_id: input.session_id,
                     exit_code: None,
@@ -266,11 +450,26 @@ impl AgentTool for DelegateExternalAgentTool {
                     changed_files: Vec::new(),
                     git_diff_stat: None,
                     output: "No project worktree is open to run the external agent in.".to_string(),
+                    attempted_clis: Vec::new(),
                     fallback_guidance: Some(
                         "Complete the task using native tools.".to_string(),
                     ),
                 });
             };
+
+            let mut candidates = vec![primary_cli.clone()];
+            if supervisor_settings.auto_fallback {
+                for fallback in &supervisor_settings.fallback_clis {
+                    let trimmed = fallback.trim();
+                    if !trimmed.is_empty()
+                        && !candidates
+                            .iter()
+                            .any(|existing| cli_binary_name(existing) == cli_binary_name(trimmed))
+                    {
+                        candidates.push(trimmed.to_string());
+                    }
+                }
+            }
 
             let timeout_secs = input
                 .timeout_secs
@@ -279,36 +478,123 @@ impl AgentTool for DelegateExternalAgentTool {
             let cooldown_secs = supervisor_settings.rate_limit_cooldown_secs;
             let effort = supervisor_settings.effort.clone();
 
-            let result = cx
-                .background_spawn(async move {
-                    run_external_cli(
-                        &cli_command,
-                        &work_dir,
-                        &input,
-                        model.as_deref(),
-                        effort.as_deref(),
-                        timeout_secs,
-                        &background_executor,
-                    )
-                    .await
-                })
-                .await;
+            let mut attempted_clis = Vec::new();
+            let mut last_failure: Option<DelegateExternalAgentOutput> = None;
 
-            match result {
-                Ok(output) => match output.status {
-                    ExternalAgentStatus::Success => Ok(output),
-                    ExternalAgentStatus::RateLimited => {
-                        runtime_state.lock().record_rate_limit(
-                            Instant::now(),
-                            cooldown_secs,
-                            output.output.clone(),
+            for (index, candidate_cli) in candidates.iter().enumerate() {
+                if let Some((remaining_secs, reason)) = runtime_state
+                    .lock()
+                    .active_cooldown(candidate_cli, Instant::now())
+                {
+                    attempted_clis.push(format!("{candidate_cli} (cooldown {remaining_secs}s)"));
+                    last_failure = Some(DelegateExternalAgentOutput {
+                        status: ExternalAgentStatus::RateLimited,
+                        cli_command: candidate_cli.clone(),
+                        model: model.clone(),
+                        session_id: input.session_id.clone(),
+                        exit_code: None,
+                        retry_after_secs: Some(remaining_secs),
+                        changed_files: Vec::new(),
+                        git_diff_stat: None,
+                        output: format!(
+                            "External agent '{candidate_cli}' is in rate-limit cooldown ({remaining_secs}s remaining): {reason}"
+                        ),
+                        attempted_clis: attempted_clis.clone(),
+                        fallback_guidance: Some(
+                            "Do not retry the rate-limited CLI during cooldown. Complete the task yourself using native tools."
+                                .to_string(),
+                        ),
+                    });
+                    continue;
+                }
+
+                // Only pass the configured model override to the primary CLI; fallback CLIs use their own authorized default model.
+                let candidate_model = if index == 0 { model.clone() } else { None };
+                let cli_to_run = resolve_cli_executable(candidate_cli)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| candidate_cli.clone());
+                let input_for_run = input.clone();
+                let work_dir_for_run = work_dir.clone();
+                let effort_for_run = if index == 0 { effort.clone() } else { None };
+                let bg_for_run = background_executor.clone();
+
+                let result = cx
+                    .background_spawn(async move {
+                        run_external_cli(
+                            &cli_to_run,
+                            &work_dir_for_run,
+                            &input_for_run,
+                            candidate_model.as_deref(),
+                            effort_for_run.as_deref(),
+                            timeout_secs,
+                            &bg_for_run,
+                        )
+                        .await
+                    })
+                    .await;
+
+                match result {
+                    Ok(mut output) => match output.status {
+                        ExternalAgentStatus::Success => {
+                            attempted_clis.push(candidate_cli.clone());
+                            output.attempted_clis = attempted_clis;
+                            return Ok(output);
+                        }
+                        ExternalAgentStatus::RateLimited => {
+                            runtime_state.lock().record_rate_limit(
+                                candidate_cli,
+                                Instant::now(),
+                                cooldown_secs,
+                                output.output.clone(),
+                            );
+                            attempted_clis.push(format!("{candidate_cli} (rate_limited)"));
+                            output.attempted_clis = attempted_clis.clone();
+                            last_failure = Some(output);
+                        }
+                        ExternalAgentStatus::AuthError | ExternalAgentStatus::Unavailable => {
+                            attempted_clis.push(format!("{candidate_cli} ({:?})", output.status));
+                            output.attempted_clis = attempted_clis.clone();
+                            last_failure = Some(output);
+                        }
+                        _ => {
+                            attempted_clis.push(candidate_cli.clone());
+                            output.attempted_clis = attempted_clis;
+                            return Err(output);
+                        }
+                    },
+                    Err(mut error_output) => {
+                        let can_fallback = matches!(
+                            error_output.status,
+                            ExternalAgentStatus::Unavailable
+                                | ExternalAgentStatus::RateLimited
+                                | ExternalAgentStatus::AuthError
                         );
-                        Err(output)
+                        attempted_clis.push(format!("{candidate_cli} ({:?})", error_output.status));
+                        error_output.attempted_clis = attempted_clis.clone();
+                        if can_fallback {
+                            last_failure = Some(error_output);
+                        } else {
+                            return Err(error_output);
+                        }
                     }
-                    _ => Err(output),
-                },
-                Err(error_output) => Err(error_output),
+                }
             }
+
+            Err(last_failure.unwrap_or_else(|| DelegateExternalAgentOutput {
+                status: ExternalAgentStatus::Unavailable,
+                cli_command: primary_cli,
+                model,
+                session_id: input.session_id,
+                exit_code: None,
+                retry_after_secs: None,
+                changed_files: Vec::new(),
+                git_diff_stat: None,
+                output: "All configured external CLIs are unavailable or in cooldown.".to_string(),
+                attempted_clis,
+                fallback_guidance: Some(
+                    "Complete the task yourself using your own native tools.".to_string(),
+                ),
+            }))
         })
     }
 }
@@ -361,6 +647,7 @@ async fn run_external_cli(
             } else {
                 format!("Failed to start '{cli_command}': {error}")
             },
+            attempted_clis: Vec::new(),
             fallback_guidance: Some(
                 "External CLI could not be started. Proceed with your own native tools."
                     .to_string(),
@@ -419,9 +706,8 @@ async fn run_external_cli(
             retry_after_secs: None,
             changed_files,
             git_diff_stat,
-            output: format!(
-                "External CLI '{cli_command}' timed out after {timeout_secs}s."
-            ),
+            output: format!("External CLI '{cli_command}' timed out after {timeout_secs}s."),
+            attempted_clis: Vec::new(),
             fallback_guidance: Some(
                 "Inspect any partially changed files above and continue the task yourself."
                     .to_string(),
@@ -449,6 +735,7 @@ async fn run_external_cli(
             changed_files,
             git_diff_stat,
             output: output_text,
+            attempted_clis: Vec::new(),
             fallback_guidance: None,
         });
     }
@@ -488,6 +775,7 @@ async fn run_external_cli(
         changed_files,
         git_diff_stat,
         output: truncate_output(&combined_error.trim()),
+        attempted_clis: Vec::new(),
         fallback_guidance,
     })
 }
@@ -501,39 +789,78 @@ pub fn build_cli_args(
     session_id: Option<&str>,
     timeout_secs: u64,
 ) -> Vec<String> {
-    let binary_name = Path::new(cli_command)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(cli_command);
+    let binary_name = cli_binary_name(cli_command);
 
     let mut args = Vec::new();
-    if binary_name == "agy" {
-        args.push("--output-format".to_string());
-        args.push("json".to_string());
-        args.push("--mode".to_string());
-        args.push(task_kind.cli_mode().to_string());
-        args.push("--print-timeout".to_string());
-        args.push(format!("{timeout_secs}s"));
-        if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
-            args.push("--model".to_string());
-            args.push(model.to_string());
+    match binary_name.as_str() {
+        "agy" => {
+            args.push("--output-format".to_string());
+            args.push("json".to_string());
+            args.push("--mode".to_string());
+            args.push(task_kind.cli_mode().to_string());
+            args.push("--print-timeout".to_string());
+            args.push(format!("{timeout_secs}s"));
+            if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            if let Some(effort) = effort.map(str::trim).filter(|value| !value.is_empty()) {
+                args.push("--effort".to_string());
+                args.push(effort.to_string());
+            }
+            if let Some(session_id) = session_id.map(str::trim).filter(|value| !value.is_empty()) {
+                args.push("--conversation".to_string());
+                args.push(session_id.to_string());
+            }
+            args.push(format!("--print={prompt}"));
         }
-        if let Some(effort) = effort.map(str::trim).filter(|value| !value.is_empty()) {
-            args.push("--effort".to_string());
-            args.push(effort.to_string());
+        "opencode" => {
+            args.push("run".to_string());
+            args.push("--format".to_string());
+            args.push("json".to_string());
+            if matches!(
+                task_kind,
+                ExternalTaskKind::Investigate | ExternalTaskKind::Review
+            ) {
+                args.push("--agent".to_string());
+                args.push("plan".to_string());
+            }
+            if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            if let Some(effort) = effort.map(str::trim).filter(|value| !value.is_empty()) {
+                args.push("--variant".to_string());
+                args.push(effort.to_string());
+            }
+            if let Some(session_id) = session_id.map(str::trim).filter(|value| !value.is_empty()) {
+                args.push("--session".to_string());
+                args.push(session_id.to_string());
+            }
+            args.push(prompt.to_string());
         }
-        if let Some(session_id) = session_id.map(str::trim).filter(|value| !value.is_empty()) {
-            args.push("--conversation".to_string());
-            args.push(session_id.to_string());
+        "claude" => {
+            args.push("-p".to_string());
+            args.push(prompt.to_string());
+            args.push("--output-format".to_string());
+            args.push("json".to_string());
+            if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            if let Some(session_id) = session_id.map(str::trim).filter(|value| !value.is_empty()) {
+                args.push("--resume".to_string());
+                args.push(session_id.to_string());
+            }
         }
-        args.push(format!("--print={prompt}"));
-    } else {
-        args.push("-p".to_string());
-        if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
-            args.push("--model".to_string());
-            args.push(model.to_string());
+        _ => {
+            args.push("-p".to_string());
+            if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            args.push(prompt.to_string());
         }
-        args.push(prompt.to_string());
     }
     args
 }
@@ -596,21 +923,26 @@ pub fn parse_cli_output(stdout: &str) -> ParsedCliOutput {
 }
 
 fn extract_from_json_value(value: &serde_json::Value) -> ParsedCliOutput {
-    let session_id = ["session_id", "conversation_id", "conversationId", "sessionId"]
-        .iter()
-        .find_map(|key| value.get(*key).and_then(|v| v.as_str()).map(str::to_string));
+    let session_id = [
+        "session_id",
+        "conversation_id",
+        "conversationId",
+        "sessionId",
+    ]
+    .iter()
+    .find_map(|key| value.get(*key).and_then(|v| v.as_str()).map(str::to_string));
 
     let text = ["result", "response", "output", "text", "message", "content"]
         .iter()
         .find_map(|key| value.get(*key).and_then(|v| v.as_str()).map(str::to_string));
 
-    let error = value
-        .get("error")
-        .and_then(|err| {
-            err.as_str()
+    let error = value.get("error").and_then(|err| {
+        err.as_str().map(str::to_string).or_else(|| {
+            err.get("message")
+                .and_then(|m| m.as_str())
                 .map(str::to_string)
-                .or_else(|| err.get("message").and_then(|m| m.as_str()).map(str::to_string))
-        });
+        })
+    });
 
     ParsedCliOutput {
         text,
@@ -822,20 +1154,70 @@ mod tests {
     fn test_supervisor_cooldown_prevents_hammering() {
         let mut state = SupervisorRuntimeState::default();
         let now = Instant::now();
-        assert!(state.active_cooldown(now).is_none());
+        assert!(state.active_cooldown("agy", now).is_none());
 
-        state.record_rate_limit(now, 300, "429 quota".to_string());
+        state.record_rate_limit("agy", now, 300, "429 quota".to_string());
         let (remaining, reason) = state
-            .active_cooldown(now + Duration::from_secs(10))
-            .expect("cooldown should be active");
+            .active_cooldown("agy", now + Duration::from_secs(10))
+            .expect("cooldown should be active for agy");
         assert!(remaining >= 289 && remaining <= 290);
         assert_eq!(reason, "429 quota");
 
-        assert!(state.active_cooldown(now + Duration::from_secs(301)).is_none());
+        assert!(
+            state
+                .active_cooldown("opencode", now + Duration::from_secs(10))
+                .is_none()
+        );
+
+        assert!(
+            state
+                .active_cooldown("agy", now + Duration::from_secs(301))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_build_cli_args_for_opencode_and_parse_models() {
+        let args = build_cli_args(
+            "opencode",
+            ExternalTaskKind::Investigate,
+            "Trace auth bug",
+            Some("opencode/claude-haiku-5-5"),
+            Some("high"),
+            Some("sess-1"),
+            120,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "run",
+                "--format",
+                "json",
+                "--agent",
+                "plan",
+                "--model",
+                "opencode/claude-haiku-5-5",
+                "--variant",
+                "high",
+                "--session",
+                "sess-1",
+                "Trace auth bug",
+            ]
+        );
+
+        let models = parse_models_list(
+            "INFO starting\nopencode/beam-free\nopencode/claude-haiku-5-5\nUsage: foo\n",
+        );
+        assert_eq!(
+            models,
+            vec!["opencode/beam-free", "opencode/claude-haiku-5-5"]
+        );
     }
 
     #[gpui::test]
-    async fn test_run_external_cli_tracks_changed_files_and_rate_limit(cx: &mut gpui::TestAppContext) {
+    async fn test_run_external_cli_tracks_changed_files_and_rate_limit(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let temp_dir = tempfile::tempdir().unwrap();
         let work_dir = temp_dir.path();
 
@@ -911,7 +1293,13 @@ mod tests {
         assert_eq!(output.output, "Applied changes");
         assert!(output.changed_files.contains(&"existing.txt".to_string()));
         assert!(output.changed_files.contains(&"created.txt".to_string()));
-        assert!(output.git_diff_stat.as_deref().unwrap_or("").contains("existing.txt"));
+        assert!(
+            output
+                .git_diff_stat
+                .as_deref()
+                .unwrap_or("")
+                .contains("existing.txt")
+        );
 
         // Now simulate a 429 rate limit error from the CLI.
         #[cfg(unix)]
