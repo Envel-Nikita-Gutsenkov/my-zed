@@ -415,14 +415,12 @@ fn chat_completion_reasoning_effort(
     model: &AvailableModel,
 ) -> Option<open_ai::ReasoningEffort> {
     if model.reasoning_effort == Some(open_ai::ReasoningEffort::None) {
-        return Some(open_ai::ReasoningEffort::None);
+        return None;
     }
 
     if request.thinking_allowed {
         selected_thinking_reasoning_effort(request)
             .or_else(|| default_thinking_reasoning_effort(model))
-    } else if supports_none_reasoning_effort(model) {
-        Some(open_ai::ReasoningEffort::None)
     } else {
         None
     }
@@ -540,10 +538,7 @@ mod tests {
         );
 
         request.thinking_allowed = false;
-        assert_eq!(
-            chat_completion_reasoning_effort(&request, &model),
-            Some(open_ai::ReasoningEffort::None)
-        );
+        assert_eq!(chat_completion_reasoning_effort(&request, &model), None);
     }
 
     #[test]
@@ -566,10 +561,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(
-            chat_completion_reasoning_effort(&request, &model),
-            Some(open_ai::ReasoningEffort::None)
-        );
+        assert_eq!(chat_completion_reasoning_effort(&request, &model), None);
     }
 
     #[test]
