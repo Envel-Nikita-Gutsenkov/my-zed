@@ -17,9 +17,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release (tag will be v<version>)"
+        description: "Version to release (e.g. 1.31.0-my.26; tag will be v<version>)"
         required: true
-        default: "1.31.0"
+        default: "1.31.0-my.26"
       channel:
         description: "Release channel baked into the binary"
         required: false
@@ -68,12 +68,13 @@ jobs:
         shell: bash
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            version="${GITHUB_REF_NAME#v}"
+            version="${GITHUB_REF_NAME}"
             channel="stable"
           else
             version="${{ inputs.version }}"
             channel="${{ inputs.channel }}"
           fi
+          version="${version#v}"
           if [[ -z "$version" ]]; then
             echo "Version could not be resolved" >&2
             exit 1
@@ -278,9 +279,90 @@ jobs:
           done
           exit 1
 
+  manifest:
+    name: Publish release manifest
+    needs: [prepare, publish-linux, publish-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      COMMIT: ${{ github.sha }}
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Generate latest.json manifest
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          channel = os.environ["CHANNEL"]
+          commit = os.environ["COMMIT"]
+          repo = os.environ["GH_REPO"]
+          tag = f"v{version}"
+          build_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          platform_files = {
+              "linux-x86_64": Path("dist/linux-x86_64/zed-linux-x86_64.tar.gz"),
+              "windows-x86_64": Path("dist/windows-x86_64/my-zed-x86_64.exe"),
+          }
+
+          assets = []
+          for platform, path in platform_files.items():
+              if not path.is_file():
+                  raise FileNotFoundError(f"Expected artifact not found: {path}")
+              sha256 = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      sha256.update(chunk)
+              filename = path.name
+              assets.append({
+                  "platform": platform,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
+                  "sha256": sha256.hexdigest(),
+                  "size": path.stat().st_size,
+                  "filename": filename,
+              })
+
+          manifest = {
+              "version": version,
+              "channel": channel,
+              "commit": commit,
+              "build_date": build_date,
+              "assets": assets,
+          }
+
+          Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(Path("latest.json").read_text())
+          PY
+
+      - name: Upload latest.json to release
+        shell: bash
+        run: |
+          tag="v$VERSION"
+          for attempt in 1 2 3; do
+            if gh release upload "$tag" latest.json --clobber; then
+              exit 0
+            fi
+            echo "upload attempt $attempt failed, retrying"
+            sleep 5
+          done
+          exit 1
+
   prune:
     name: Prune old releases
-    needs: [publish-linux, publish-windows]
+    needs: [publish-linux, publish-windows, manifest]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10

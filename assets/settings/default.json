@@ -1872,7 +1872,7 @@
   "disable_ai": false,
   // Automatically update Zed. This setting may be ignored on Linux if
   // installed through a package manager.
-  "auto_update": false,
+  "auto_update": true,
   // Runtime limits and the built-in process resource monitor. Everything here is
   // a toggle: set `monitor_enabled` to false to stop sampling entirely.
   "resources": {

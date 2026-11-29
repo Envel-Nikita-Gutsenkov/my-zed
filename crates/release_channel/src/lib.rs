@@ -204,10 +204,7 @@ impl ReleaseChannel {
 
     /// Returns whether we want to poll for updates for this [`ReleaseChannel`]
     pub fn poll_for_updates(&self) -> bool {
-        // This is a personal fork installed outside the official Zed release
-        // channel. Polling for updates would replace it with the upstream
-        // binary, so updates are disabled unconditionally.
-        false
+        true
     }
 
     /// Returns the display name for this [`ReleaseChannel`].

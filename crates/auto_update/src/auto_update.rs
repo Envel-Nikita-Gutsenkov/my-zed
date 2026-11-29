@@ -12,6 +12,7 @@ use release_channel::{AppCommitSha, ReleaseChannel};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use settings::{RegisterSetting, Settings, SettingsStore};
+use sha2::{Digest, Sha256};
 use smol::fs::File;
 use smol::{
     fs,
@@ -33,6 +34,7 @@ use util::command::new_command;
 use workspace::Workspace;
 
 const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-updated-notification";
+const FORK_GITHUB_REPO: &str = "Envel-Nikita-Gutsenkov/my-zed";
 
 #[derive(Debug)]
 struct MissingDependencyError(String);
@@ -193,6 +195,24 @@ pub struct AutoUpdater {
 pub struct ReleaseAsset {
     pub version: String,
     pub url: String,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseManifest {
+    pub version: String,
+    pub channel: String,
+    pub commit: String,
+    pub build_date: String,
+    pub assets: Vec<ManifestAsset>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ManifestAsset {
+    pub platform: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+    pub filename: String,
 }
 
 struct MacOsUnmounter<'a> {
@@ -732,6 +752,54 @@ impl AutoUpdater {
         })
     }
 
+    fn latest_manifest_url() -> String {
+        format!("https://github.com/{FORK_GITHUB_REPO}/releases/latest/download/latest.json")
+    }
+
+    async fn get_fork_release_manifest(
+        this: &Entity<Self>,
+        os: &str,
+        arch: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<(String, ManifestAsset)> {
+        let http_client = this.read_with(cx, |this, _| this.client.http_client());
+        let manifest_url = Self::latest_manifest_url();
+
+        let mut response = http_client
+            .get(&manifest_url, Default::default(), true)
+            .await?;
+        let mut body = Vec::new();
+        response.body_mut().read_to_end(&mut body).await?;
+
+        anyhow::ensure!(
+            response.status().is_success(),
+            "failed to fetch release manifest from {manifest_url}: {:?}",
+            String::from_utf8_lossy(&body),
+        );
+
+        let manifest: ReleaseManifest =
+            serde_json::from_slice(body.as_slice()).with_context(|| {
+                format!(
+                    "error deserializing release manifest {:?}",
+                    String::from_utf8_lossy(&body),
+                )
+            })?;
+
+        let target_platform = format!("{os}-{arch}");
+        let asset = manifest
+            .assets
+            .into_iter()
+            .find(|asset| asset.platform == target_platform)
+            .with_context(|| {
+                format!(
+                    "release manifest for {} does not contain an asset for platform {target_platform}",
+                    manifest.version
+                )
+            })?;
+
+        Ok((manifest.version, asset))
+    }
+
     async fn update(this: Entity<Self>, cx: &mut AsyncApp) -> Result<()> {
         let (client, installed_version, previous_status, release_channel) =
             this.read_with(cx, |this, cx| {
@@ -751,9 +819,8 @@ impl AutoUpdater {
             cx.notify();
         });
 
-        let fetched_release_data =
-            Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx).await?;
-        let fetched_version = fetched_release_data.clone().version;
+        let (fetched_version, fetched_asset) =
+            Self::get_fork_release_manifest(&this, OS, ARCH, cx).await?;
         let app_commit_sha = Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
         let newer_version = Self::check_if_fetched_version_is_newer(
             release_channel,
@@ -790,12 +857,18 @@ impl AutoUpdater {
         let installer_dir = InstallerDir::new()
             .await
             .context("Failed to create installer dir")?;
-        let target_path = Self::target_path(&installer_dir).await?;
+        let target_path = Self::target_path(&installer_dir, &fetched_asset.filename).await?;
         let progress_entity = this.clone();
         let mut progress_cx = cx.clone();
+        let expected_sha256 = fetched_asset.sha256.clone();
+        let fetched_release_data = ReleaseAsset {
+            version: newer_version.to_string(),
+            url: fetched_asset.url,
+        };
         download_release(
             &target_path,
             fetched_release_data,
+            Some(&expected_sha256),
             client,
             move |progress| {
                 progress_entity.update(&mut progress_cx, |this, cx| {
@@ -915,15 +988,11 @@ impl AutoUpdater {
         Ok(())
     }
 
-    async fn target_path(installer_dir: &InstallerDir) -> Result<PathBuf> {
-        let filename = match OS {
-            "macos" => anyhow::Ok("Zed.dmg"),
-            "linux" => Ok("zed.tar.gz"),
-            "windows" => Ok("Zed.exe"),
-            unsupported_os => anyhow::bail!("not supported: {unsupported_os}"),
-        }?;
-
-        Ok(installer_dir.path().join(filename))
+    async fn target_path(installer_dir: &InstallerDir, filename: &str) -> Result<PathBuf> {
+        let file_name = Path::new(filename)
+            .file_name()
+            .with_context(|| format!("invalid asset filename: {filename}"))?;
+        Ok(installer_dir.path().join(file_name))
     }
 
     #[cfg_attr(test, allow(dead_code))]
@@ -952,14 +1021,50 @@ impl AutoUpdater {
         }
     }
 
+    fn fork_build_number(version: &Version) -> Option<u64> {
+        version
+            .pre
+            .as_str()
+            .strip_prefix("my.")
+            .and_then(|number| number.parse::<u64>().ok())
+    }
+
     fn check_if_fetched_version_is_newer_non_nightly(
-        mut installed_version: Version,
+        installed_version: Version,
         fetched_version: Version,
     ) -> Option<Version> {
-        // For non-nightly releases, ignore build and pre-release fields as they're not provided by our endpoints right now.
-        installed_version.pre = semver::Prerelease::EMPTY;
-        installed_version.build = semver::BuildMetadata::EMPTY;
-        (fetched_version > installed_version).then_some(fetched_version)
+        let installed_core = (
+            installed_version.major,
+            installed_version.minor,
+            installed_version.patch,
+        );
+        let fetched_core = (
+            fetched_version.major,
+            fetched_version.minor,
+            fetched_version.patch,
+        );
+
+        let is_newer = if fetched_core != installed_core {
+            fetched_core > installed_core
+        } else {
+            match (
+                Self::fork_build_number(&installed_version),
+                Self::fork_build_number(&fetched_version),
+            ) {
+                (Some(installed_build), Some(fetched_build)) => fetched_build > installed_build,
+                // A fork release (e.g. `1.31.0-my.27`) supersedes a plain upstream base (`1.31.0`).
+                (None, Some(_)) => installed_version.pre.is_empty(),
+                (Some(_), None) => false,
+                (None, None) => {
+                    let mut installed_base = installed_version;
+                    installed_base.pre = semver::Prerelease::EMPTY;
+                    installed_base.build = semver::BuildMetadata::EMPTY;
+                    fetched_version > installed_base
+                }
+            }
+        };
+
+        is_newer.then_some(fetched_version)
     }
 
     pub fn set_should_show_update_notification(
@@ -1071,6 +1176,7 @@ async fn cleanup_remote_server_cache(
 async fn download_release(
     target_path: &Path,
     release: ReleaseAsset,
+    expected_sha256: Option<&str>,
     client: Arc<HttpClientWithUrl>,
     mut on_progress: impl FnMut(Option<f32>),
 ) -> Result<()> {
@@ -1090,6 +1196,7 @@ async fn download_release(
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|total_bytes| *total_bytes > 0);
 
+    let mut hasher = Sha256::new();
     let mut downloaded_bytes: u64 = 0;
     let mut last_reported_percent: Option<u8> = None;
     let mut buffer = [0u8; 8192];
@@ -1099,7 +1206,9 @@ async fn download_release(
         if bytes_read == 0 {
             break;
         }
-        target_file.write_all(&buffer[..bytes_read]).await?;
+        let chunk = &buffer[..bytes_read];
+        target_file.write_all(chunk).await?;
+        hasher.update(chunk);
         downloaded_bytes += bytes_read as u64;
 
         if let Some(total_bytes) = total_bytes {
@@ -1113,6 +1222,21 @@ async fn download_release(
         }
     }
     target_file.flush().await?;
+    if let Some(expected_sha256) = expected_sha256 {
+        let actual_sha256 = hex::encode(hasher.finalize());
+        if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+            if let Err(error) = fs::remove_file(target_path).await {
+                log::warn!(
+                    "failed to remove corrupted update at {}: {error:#}",
+                    target_path.display()
+                );
+            }
+            anyhow::bail!(
+                "sha256 mismatch for {}: expected {expected_sha256}, got {actual_sha256}",
+                target_path.display()
+            );
+        }
+    }
     if total_bytes.is_some() && last_reported_percent != Some(100) {
         on_progress(Some(1.0));
     }
@@ -1410,27 +1534,53 @@ mod tests {
             let clock = Arc::new(FakeSystemClock::new());
             let release_available = Arc::clone(&release_available);
             let dmg_rx = Arc::new(parking_lot::Mutex::new(Some(dmg_rx)));
+            let payload = "<fake-zed-update>";
+            let payload_sha256 = hex::encode(Sha256::digest(payload.as_bytes()));
+            let platform = format!("{OS}-{ARCH}");
             let fake_client_http = FakeHttpClient::create(move |req| {
                 let release_available = release_available.load(atomic::Ordering::Relaxed);
                 let dmg_rx = dmg_rx.clone();
+                let payload_sha256 = payload_sha256.clone();
+                let platform = platform.clone();
                 async move {
-                if req.uri().path() == "/releases/stable/latest/asset" {
-                    if release_available {
-                        return Ok(Response::builder().status(200).body(
-                            r#"{"version":"0.100.1","url":"https://test.example/new-download"}"#.into()
-                        ).unwrap());
-                    } else {
-                        return Ok(Response::builder().status(200).body(
-                            r#"{"version":"0.100.0","url":"https://test.example/old-download"}"#.into()
-                        ).unwrap());
+                    if req.uri().to_string() == AutoUpdater::latest_manifest_url() {
+                        let version = if release_available {
+                            "0.100.1"
+                        } else {
+                            "0.100.0"
+                        };
+                        let url = if release_available {
+                            "https://test.example/new-download"
+                        } else {
+                            "https://test.example/old-download"
+                        };
+                        let manifest = ReleaseManifest {
+                            version: version.to_string(),
+                            channel: "stable".to_string(),
+                            commit: "deadbeef".to_string(),
+                            build_date: "2026-11-29T00:00:00Z".to_string(),
+                            assets: vec![ManifestAsset {
+                                platform,
+                                url: url.to_string(),
+                                sha256: payload_sha256,
+                                size: payload.len() as u64,
+                                filename: "my-zed-test-asset.tar.gz".to_string(),
+                            }],
+                        };
+                        return Ok(Response::builder()
+                            .status(200)
+                            .body(serde_json::to_string(&manifest).unwrap().into())
+                            .unwrap());
+                    } else if req.uri().path() == "/new-download" {
+                        return Ok(Response::builder()
+                            .status(200)
+                            .body({
+                                let dmg_rx = dmg_rx.lock().take().unwrap();
+                                dmg_rx.await.unwrap().into()
+                            })
+                            .unwrap());
                     }
-                } else if req.uri().path() == "/new-download" {
-                    return Ok(Response::builder().status(200).body({
-                        let dmg_rx = dmg_rx.lock().take().unwrap();
-                        dmg_rx.await.unwrap().into()
-                    }).unwrap());
-                }
-                Ok(Response::builder().status(404).body("".into()).unwrap())
+                    Ok(Response::builder().status(404).body("".into()).unwrap())
                 }
             });
             let client = Client::new(clock, fake_client_http, cx);
@@ -1534,7 +1684,7 @@ mod tests {
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<f32>::new()));
-        download_release(&target_path, release, client, {
+        download_release(&target_path, release, None, client, {
             let reported = reported.clone();
             move |fraction| {
                 if let Some(fraction) = fraction {
@@ -1594,7 +1744,7 @@ mod tests {
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<Option<f32>>::new()));
-        download_release(&target_path, release, client, {
+        download_release(&target_path, release, None, client, {
             let reported = reported.clone();
             move |fraction| {
                 reported.borrow_mut().push(fraction);
@@ -1878,5 +2028,96 @@ mod tests {
             newer_version.unwrap(),
             Some(fetched_version.parse().unwrap())
         );
+    }
+
+    #[gpui::test]
+    async fn test_download_release_rejects_sha256_mismatch(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+
+        let body = b"hello world".to_vec();
+        let client = FakeHttpClient::create(move |_req| {
+            let body = body.clone();
+            async move { Ok(Response::builder().status(200).body(body.into()).unwrap()) }
+        });
+
+        let temp_dir = tempdir().unwrap();
+        let target_path = temp_dir.path().join("zed-download");
+        let release = ReleaseAsset {
+            version: "1.31.0-my.27".to_string(),
+            url: "https://test.example/download".to_string(),
+        };
+
+        let result = download_release(
+            &target_path,
+            release,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            client,
+            |_| {},
+        )
+        .await;
+
+        assert!(result.is_err(), "expected sha256 mismatch error");
+        assert!(
+            !target_path.exists(),
+            "corrupted download should be removed on sha256 mismatch"
+        );
+    }
+
+    #[test]
+    fn test_fork_version_comparison() {
+        let check = |installed: &str, fetched: &str| {
+            AutoUpdater::check_if_fetched_version_is_newer(
+                ReleaseChannel::Stable,
+                Ok(None),
+                installed.parse().unwrap(),
+                fetched.to_string(),
+                AutoUpdateStatus::Idle,
+            )
+            .unwrap()
+            .map(|v| v.to_string())
+        };
+
+        assert_eq!(check("1.31.0", "1.31.0-my.27"), Some("1.31.0-my.27".into()));
+        assert_eq!(
+            check("1.31.0-my.26", "1.31.0-my.27"),
+            Some("1.31.0-my.27".into())
+        );
+        assert_eq!(
+            check("1.31.0-my.9", "1.31.0-my.10"),
+            Some("1.31.0-my.10".into())
+        );
+        assert_eq!(check("1.31.0-my.27", "1.31.0-my.27"), None);
+        assert_eq!(check("1.31.0-my.28", "1.31.0-my.27"), None);
+        assert_eq!(check("1.31.0-my.27", "1.31.0"), None);
+        assert_eq!(
+            check("1.31.0-my.27", "1.32.0-my.1"),
+            Some("1.32.0-my.1".into())
+        );
+    }
+
+    #[test]
+    fn test_manifest_deserialization() {
+        let json = r#"{
+            "version": "1.31.0-my.26",
+            "channel": "stable",
+            "commit": "abcdef1234567890",
+            "build_date": "2026-11-29T20:00:00Z",
+            "assets": [
+                {
+                    "platform": "linux-x86_64",
+                    "url": "https://github.com/Envel-Nikita-Gutsenkov/my-zed/releases/download/v1.31.0-my.26/zed-linux-x86_64.tar.gz",
+                    "sha256": "deadbeef",
+                    "size": 123456,
+                    "filename": "zed-linux-x86_64.tar.gz"
+                }
+            ]
+        }"#;
+
+        let manifest: ReleaseManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(manifest.version, "1.31.0-my.26");
+        assert_eq!(manifest.channel, "stable");
+        assert_eq!(manifest.assets.len(), 1);
+        assert_eq!(manifest.assets[0].platform, "linux-x86_64");
+        assert_eq!(manifest.assets[0].filename, "zed-linux-x86_64.tar.gz");
     }
 }
