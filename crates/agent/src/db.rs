@@ -1551,7 +1551,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             details,
-            ["SCAN threads USING COVERING INDEX threads_list_metadata"]
+            ["SCAN threads USING COVERING INDEX threads_list_metadata_v2"]
         );
     }
 
