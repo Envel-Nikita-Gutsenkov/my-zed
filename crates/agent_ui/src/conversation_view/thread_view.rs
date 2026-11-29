@@ -82,6 +82,15 @@ pub(super) fn subagent_label(thread: &AcpThread) -> SharedString {
 pub(crate) const UNSETTLED_SUBMISSION_REVEAL_DELAY: Duration = Duration::from_secs(1);
 
 const DATA_RETENTION_LEARN_MORE_URL: &str = "https://support.claude.com/en/articles/15425996-data-retention-practices-for-mythos-class-models";
+const DELEGATE_EXTERNAL_AGENT_TOOL_NAME: &str = "delegate_external_agent";
+
+struct ExternalAgentCardInfo {
+    cli_name: String,
+    task_kind: Option<String>,
+    model: Option<String>,
+    session_id: Option<String>,
+    prompt: Option<String>,
+}
 
 pub(super) struct ThreadRecovery {
     pub session_id: acp_v2::SessionId,
@@ -10571,7 +10580,12 @@ impl ThreadView {
         let needs_confirmation =
             matches!(tool_call.status(), ToolCallStatus::WaitingForConfirmation)
                 || generic_permissions.is_some();
-        let is_terminal_tool = matches!(tool_call.kind(), acp_v2::ToolKind::Execute);
+        let is_delegate_external_agent = tool_call
+            .tool_name
+            .as_ref()
+            .is_some_and(|tool_name| tool_name.as_ref() == DELEGATE_EXTERNAL_AGENT_TOOL_NAME);
+        let is_terminal_tool =
+            matches!(tool_call.kind(), acp_v2::ToolKind::Execute) && !is_delegate_external_agent;
 
         let is_edit = matches!(tool_call.kind(), acp_v2::ToolKind::Edit)
             || tool_call.diffs().next().is_some()
@@ -10601,14 +10615,17 @@ impl ThreadView {
             })
             .unwrap_or((false, focus_handle.clone()));
 
-        let use_card_layout = needs_confirmation || is_edit || is_terminal_tool;
+        let use_card_layout =
+            needs_confirmation || is_edit || is_terminal_tool || is_delegate_external_agent;
 
         let has_image_content = tool_call.content().iter().any(|c| c.image().is_some());
 
-        let should_show_raw_input = !is_terminal_tool && !is_edit && !has_image_content;
+        let should_show_raw_input =
+            !is_terminal_tool && !is_edit && !has_image_content && !is_delegate_external_agent;
 
         let has_content = !tool_call.content().is_empty()
-            || (should_show_raw_input && tool_call.raw_input.is_some());
+            || (should_show_raw_input && tool_call.raw_input.is_some())
+            || is_delegate_external_agent;
 
         let is_collapsible = has_content && !needs_confirmation;
         let is_open = self
@@ -10750,6 +10767,25 @@ impl ThreadView {
                 | ToolCallStatus::Paused
                 | ToolCallStatus::Completed
                 | ToolCallStatus::Failed
+                | ToolCallStatus::Canceled
+                    if is_delegate_external_agent =>
+                {
+                    self.render_delegate_external_agent_body(
+                        active_session_id,
+                        entry_ix,
+                        tool_call,
+                        use_card_layout,
+                        failed_or_canceled,
+                        focus_handle,
+                        window,
+                        cx,
+                    )
+                }
+                ToolCallStatus::Pending
+                | ToolCallStatus::InProgress
+                | ToolCallStatus::Paused
+                | ToolCallStatus::Completed
+                | ToolCallStatus::Failed
                 | ToolCallStatus::Canceled => v_flex()
                     .when(should_show_raw_input, |this| {
                         this.mt_1p5().w_full().child(
@@ -10866,8 +10902,17 @@ impl ThreadView {
                         .bg(self.tool_card_header_bg(cx)),
                     )
                 } else {
+                    let is_in_progress = matches!(
+                        tool_call.status(),
+                        ToolCallStatus::Pending
+                            | ToolCallStatus::InProgress
+                            | ToolCallStatus::Paused
+                    );
+                    let elapsed = tool_call.elapsed();
+
                     this.child(
                         h_flex()
+                            .id(("tool-call-header", entry_ix))
                             .group(&card_header_id)
                             .relative()
                             .w_full()
@@ -10876,6 +10921,19 @@ impl ThreadView {
                                 this.p_0p5()
                                     .rounded_t(rems_from_px(5_f32))
                                     .bg(self.tool_card_header_bg(cx))
+                            })
+                            .when(is_delegate_external_agent && is_collapsible, |this| {
+                                this.cursor_pointer().on_click(cx.listener({
+                                    let id = tool_call.id.clone();
+                                    move |this: &mut Self, _, window, cx: &mut Context<Self>| {
+                                        this.entry_view_state.update(cx, |state, _cx| {
+                                            state.toggle_tool_call_expansion(&id);
+                                        });
+                                        this.materialize_tool_call_views(entry_ix, window, cx);
+                                        this.refresh_thread_search(window, cx);
+                                        cx.notify();
+                                    }
+                                }))
                             })
                             .child(self.render_tool_call_label(
                                 entry_ix,
@@ -10889,6 +10947,29 @@ impl ThreadView {
                             ))
                             .child(
                                 h_flex()
+                                    .when(is_delegate_external_agent, |this| {
+                                        this.gap_1p5()
+                                            .pr_1()
+                                            .when(
+                                                is_in_progress || elapsed.as_secs() > 0,
+                                                |this| {
+                                                    this.child(
+                                                        Label::new(duration_alt_display(elapsed))
+                                                            .buffer_font(cx)
+                                                            .color(Color::Muted)
+                                                            .size(LabelSize::XSmall),
+                                                    )
+                                                },
+                                            )
+                                            .when(is_in_progress && !needs_confirmation, |this| {
+                                                this.child(
+                                                    Icon::new(IconName::LoadCircle)
+                                                        .size(IconSize::Small)
+                                                        .color(Color::Muted)
+                                                        .with_rotate_animation(2),
+                                                )
+                                            })
+                                    })
                                     .when(is_collapsible || failed_or_canceled, |this| {
                                         let diff_for_discard = if has_diff_changes
                                             && is_cancelled_edit
@@ -10910,7 +10991,9 @@ impl ThreadView {
                                                         )
                                                         .opened_icon(IconName::ChevronUp)
                                                         .closed_icon(IconName::ChevronDown)
-                                                        .visible_on_hover(&card_header_id)
+                                                        .when(!is_delegate_external_agent, |this| {
+                                                            this.visible_on_hover(&card_header_id)
+                                                        })
                                                         .on_click(cx.listener({
                                                             let id = tool_call.id.clone();
                                                             move |this: &mut Self,
@@ -12412,6 +12495,266 @@ impl ThreadView {
         }
     }
 
+    fn external_agent_card_info(
+        &self,
+        tool_call: &ToolCall,
+        cx: &Context<Self>,
+    ) -> ExternalAgentCardInfo {
+        let raw_output = tool_call.raw_output.as_ref();
+        let raw_input = tool_call.raw_input.as_ref();
+
+        let cli_command = raw_output
+            .and_then(|value| value.get("cli_command"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                let session_id = self.thread.read(cx).session_id();
+                self.as_native_connection(cx)
+                    .and_then(|connection| connection.thread(session_id, cx))
+                    .map(|thread| thread.read(cx).supervisor_cli(cx))
+            })
+            .unwrap_or_else(|| AgentSettings::get_global(cx).supervisor.cli_command.clone());
+
+        let cli_name = Path::new(&cli_command)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&cli_command)
+            .to_string();
+
+        let task_kind = raw_input
+            .and_then(|value| value.get("task_kind"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
+
+        let model = raw_output
+            .and_then(|value| value.get("model"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                raw_input
+                    .and_then(|value| value.get("model"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            });
+
+        let session_id = raw_output
+            .and_then(|value| value.get("session_id"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                raw_input
+                    .and_then(|value| value.get("session_id"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            });
+
+        let prompt = raw_input
+            .and_then(|value| value.get("prompt"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
+
+        ExternalAgentCardInfo {
+            cli_name,
+            task_kind,
+            model,
+            session_id,
+            prompt,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_delegate_external_agent_body(
+        &self,
+        active_session_id: &acp_v2::SessionId,
+        entry_ix: usize,
+        tool_call: &ToolCall,
+        use_card_layout: bool,
+        failed_or_canceled: bool,
+        focus_handle: &FocusHandle,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let info = self.external_agent_card_info(tool_call, cx);
+        let is_in_progress = matches!(
+            tool_call.status(),
+            ToolCallStatus::Pending | ToolCallStatus::InProgress | ToolCallStatus::Paused
+        );
+
+        let mut meta_parts = Vec::new();
+        if !info.cli_name.is_empty() {
+            meta_parts.push(format!("CLI: {}", info.cli_name));
+        }
+        if let Some(task_kind) = info.task_kind {
+            meta_parts.push(format!("Task: {task_kind}"));
+        }
+        if let Some(model) = info.model {
+            meta_parts.push(format!("Model: {model}"));
+        }
+        if let Some(session_id) = info.session_id {
+            meta_parts.push(format!("Session: {session_id}"));
+        }
+
+        if is_in_progress {
+            let status_text = if info.cli_name.is_empty() {
+                "Waiting for external agent to finish…".to_string()
+            } else {
+                format!("Running external agent ({})…", info.cli_name)
+            };
+
+            return v_flex()
+                .p_2()
+                .gap_1p5()
+                .border_t_1()
+                .border_color(self.tool_card_border_color(cx))
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::LoadCircle)
+                                .size(IconSize::Small)
+                                .color(Color::Muted)
+                                .with_rotate_animation(2),
+                        )
+                        .child(
+                            Label::new(status_text)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        ),
+                )
+                .when(!meta_parts.is_empty(), |this| {
+                    this.child(
+                        Label::new(meta_parts.join(" · "))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .buffer_font(cx),
+                    )
+                })
+                .when_some(info.prompt, |this, prompt| {
+                    this.child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                Label::new("Prompt:")
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted)
+                                    .buffer_font(cx),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().colors().text_muted)
+                                    .child(prompt),
+                            ),
+                    )
+                })
+                .into_any_element();
+        }
+
+        if let Some(raw_output) = tool_call.raw_output.as_ref()
+            && let Some(output_text) = raw_output.get("output").and_then(|value| value.as_str())
+        {
+            if let Some(status) = raw_output.get("status").and_then(|value| value.as_str()) {
+                meta_parts.push(format!("Status: {status}"));
+            }
+            if let Some(exit_code) = raw_output.get("exit_code").and_then(|value| value.as_i64()) {
+                meta_parts.push(format!("Exit: {exit_code}"));
+            }
+
+            let changed_files: Vec<String> = raw_output
+                .get("changed_files")
+                .and_then(|value| value.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let git_diff_stat = raw_output
+                .get("git_diff_stat")
+                .and_then(|value| value.as_str())
+                .filter(|stat| !stat.trim().is_empty())
+                .map(str::to_string);
+
+            return v_flex()
+                .p_2()
+                .gap_1p5()
+                .border_t_1()
+                .border_color(self.tool_card_border_color(cx))
+                .when(!meta_parts.is_empty(), |this| {
+                    this.child(
+                        Label::new(meta_parts.join(" · "))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .buffer_font(cx),
+                    )
+                })
+                .when(!changed_files.is_empty(), |this| {
+                    this.child(
+                        Label::new(format!("Changed files: {}", changed_files.join(", ")))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .buffer_font(cx),
+                    )
+                })
+                .when_some(git_diff_stat, |this, diff_stat| {
+                    this.child(
+                        Label::new(diff_stat)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .buffer_font(cx),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            Label::new("Output:")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .buffer_font(cx),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().colors().text)
+                                .child(if output_text.trim().is_empty() {
+                                    "(no output)".to_string()
+                                } else {
+                                    output_text.to_string()
+                                }),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        v_flex()
+            .children(tool_call.content().iter().enumerate().map(
+                |(content_ix, content)| {
+                    let output_id = SharedString::from(format!(
+                        "tool-call-output-{entry_ix}-{content_ix}"
+                    ));
+                    div()
+                        .id(output_id.clone())
+                        .debug_selector(move || output_id.to_string())
+                        .child(self.render_tool_call_content(
+                            active_session_id,
+                            entry_ix,
+                            content,
+                            content_ix,
+                            tool_call,
+                            use_card_layout,
+                            failed_or_canceled,
+                            focus_handle,
+                            window,
+                            cx,
+                        ))
+                },
+            ))
+            .into_any_element()
+    }
+
     fn render_tool_call_label(
         &self,
         entry_ix: usize,
@@ -12426,6 +12769,10 @@ impl ThreadView {
         let has_location = tool_call.locations.len() == 1;
         let is_file = matches!(tool_call.kind(), acp_v2::ToolKind::Edit) && has_location;
         let is_subagent_tool_call = tool_call.is_subagent();
+        let is_delegate_external_agent = tool_call
+            .tool_name
+            .as_ref()
+            .is_some_and(|tool_name| tool_name.as_ref() == DELEGATE_EXTERNAL_AGENT_TOOL_NAME);
 
         let file_icon = if has_location {
             FileIcons::get_icon(&tool_call.locations[0].path, cx)
@@ -12460,6 +12807,11 @@ impl ThreadView {
             Icon::new(self.agent_icon)
                 .size(IconSize::Small)
                 .color(Color::Muted)
+                .into_any_element()
+        } else if is_delegate_external_agent {
+            Icon::new(IconName::Server)
+                .size(IconSize::Small)
+                .color(Color::Accent)
                 .into_any_element()
         } else {
             Icon::new(match tool_call.kind() {
@@ -12559,6 +12911,40 @@ impl ThreadView {
                         this.open_tool_call_location(entry_ix, 0, window, cx);
                     }))
                     .into_any_element()
+            } else if is_delegate_external_agent {
+                let info = self.external_agent_card_info(tool_call, cx);
+                let mut badge_parts = vec!["External agent".to_string()];
+                if !info.cli_name.is_empty() {
+                    badge_parts.push(info.cli_name);
+                }
+                if let Some(task_kind) = info.task_kind {
+                    badge_parts.push(task_kind);
+                }
+                let badge_text = badge_parts.join(" · ");
+
+                h_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .rounded_xs()
+                            .bg(cx.theme().colors().element_background)
+                            .child(
+                                Label::new(badge_text)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Accent)
+                                    .buffer_font(cx),
+                            ),
+                    )
+                    .child(self.render_markdown(
+                        tool_call.label.clone(),
+                        MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx),
+                        cx,
+                    ))
+                    .into_any()
             } else {
                 h_flex()
                     .w_full()

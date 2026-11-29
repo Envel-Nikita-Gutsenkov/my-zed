@@ -285,9 +285,15 @@ pub enum ExternalTaskKind {
 impl ExternalTaskKind {
     fn cli_mode(self) -> &'static str {
         match self {
-            Self::Investigate | Self::Review => "plan",
-            Self::Fix | Self::Implement => "auto",
+            // `agy` cannot execute tools in plan mode when run headless (`--print`), so
+            // investigate/review would come back empty. Use `auto` (which executes) and
+            // enforce read-only behavior via a prompt directive instead.
+            Self::Investigate | Self::Review | Self::Fix | Self::Implement => "auto",
         }
+    }
+
+    fn read_only(self) -> bool {
+        matches!(self, Self::Investigate | Self::Review)
     }
 }
 
@@ -837,6 +843,18 @@ pub fn build_cli_args(
                 args.push("--conversation".to_string());
                 args.push(session_id.to_string());
             }
+            let prompt = if task_kind.read_only() {
+                format!(
+                    "This is a read-only {} task. Do not create, modify, or delete files and do not run mutating commands. Only inspect and report your findings.\n\n{prompt}",
+                    match task_kind {
+                        ExternalTaskKind::Investigate => "investigation",
+                        ExternalTaskKind::Review => "review",
+                        _ => unreachable!(),
+                    }
+                )
+            } else {
+                prompt.to_string()
+            };
             args.push(format!("--print={prompt}"));
         }
         "opencode" => {
@@ -895,6 +913,7 @@ pub struct ParsedCliOutput {
     pub text: Option<String>,
     pub session_id: Option<String>,
     pub error: Option<String>,
+    pub denied_actions: Vec<String>,
 }
 
 impl ParsedCliOutput {
@@ -904,7 +923,18 @@ impl ParsedCliOutput {
         {
             return text.clone();
         }
+        if !self.denied_actions.is_empty() {
+            return format!(
+                "External agent completed without a response. It was blocked from using: {}.",
+                self.denied_actions.join(", ")
+            );
+        }
         if !stdout.trim().is_empty() {
+            // Avoid dumping a raw JSON envelope that carried no textual payload.
+            if serde_json::from_str::<serde_json::Value>(stdout.trim()).is_ok() {
+                return "External agent completed without returning a textual response."
+                    .to_string();
+            }
             return stdout.trim().to_string();
         }
         stderr.trim().to_string()
@@ -939,6 +969,9 @@ pub fn parse_cli_output(stdout: &str) -> ParsedCliOutput {
             if parsed.error.is_none() {
                 parsed.error = line_parsed.error;
             }
+            if parsed.denied_actions.is_empty() {
+                parsed.denied_actions = line_parsed.denied_actions;
+            }
             if parsed.text.is_some() && parsed.session_id.is_some() {
                 break;
             }
@@ -959,7 +992,14 @@ fn extract_from_json_value(value: &serde_json::Value) -> ParsedCliOutput {
 
     let text = ["result", "response", "output", "text", "message", "content"]
         .iter()
-        .find_map(|key| value.get(*key).and_then(|v| v.as_str()).map(str::to_string));
+        .find_map(|key| {
+            value
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
 
     let error = value.get("error").and_then(|err| {
         err.as_str().map(str::to_string).or_else(|| {
@@ -973,7 +1013,33 @@ fn extract_from_json_value(value: &serde_json::Value) -> ParsedCliOutput {
         text,
         session_id,
         error,
+        denied_actions: extract_denied_actions(value),
     }
+}
+
+fn extract_denied_actions(value: &serde_json::Value) -> Vec<String> {
+    let Some(actions) = value.get("denied_actions").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    actions
+        .iter()
+        .filter_map(|action| {
+            if let Some(name) = action.as_str() {
+                Some(name.trim().to_string()).filter(|s| !s.is_empty())
+            } else {
+                ["display_name", "name", "action", "tool"]
+                    .iter()
+                    .find_map(|key| {
+                        action
+                            .get(*key)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+            }
+        })
+        .collect()
 }
 
 pub fn classify_cli_error(message: &str) -> ExternalAgentStatus {
@@ -1092,7 +1158,7 @@ mod tests {
                 "--output-format",
                 "json",
                 "--mode",
-                "plan",
+                "auto",
                 "--print-timeout",
                 "180s",
                 "--model",
@@ -1101,7 +1167,7 @@ mod tests {
                 "high",
                 "--conversation",
                 "conv-123",
-                "--print=Find where auth tokens expire",
+                "--print=This is a read-only investigation task. Do not create, modify, or delete files and do not run mutating commands. Only inspect and report your findings.\n\nFind where auth tokens expire",
             ]
         );
 

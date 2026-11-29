@@ -1208,6 +1208,8 @@ pub struct ToolCall {
     /// sandboxing was active (see [`SANDBOX_NOT_APPLIED_META_KEY`]). `None` when
     /// the command was sandboxed normally (or sandboxing was off).
     pub sandbox_not_applied: Option<SandboxNotAppliedReason>,
+    started_at: Instant,
+    completed_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1494,7 +1496,10 @@ impl ToolCall {
             sandbox_authorization_details,
             sandbox_fallback_authorization_details,
             sandbox_not_applied,
+            started_at: Instant::now(),
+            completed_at: None,
         };
+        result.sync_completion_time();
         result.update_raw_output_content(&language_registry, cx);
         Ok(result)
     }
@@ -1527,6 +1532,27 @@ impl ToolCall {
             )
     }
 
+    pub fn elapsed(&self) -> Duration {
+        self.completed_at
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.started_at)
+    }
+
+    fn sync_completion_time(&mut self) {
+        let is_finished = matches!(
+            self.underlying_status(),
+            ToolCallStatus::Completed
+                | ToolCallStatus::Failed
+                | ToolCallStatus::Canceled
+                | ToolCallStatus::Rejected
+        );
+        if is_finished {
+            self.completed_at.get_or_insert_with(Instant::now);
+        } else {
+            self.completed_at = None;
+        }
+    }
+
     fn underlying_status(&self) -> ToolCallStatus {
         self.local_status
             .or_else(|| ToolCallStatus::from_reported(self.reported_status.as_ref()))
@@ -1543,12 +1569,14 @@ impl ToolCall {
         self.local_status = (Some(status)
             != ToolCallStatus::from_reported(self.reported_status.as_ref()))
         .then_some(status);
+        self.sync_completion_time();
     }
 
     fn set_local_status(&mut self, status: ToolCallStatus) {
         // An explicit decision survives a later clear of reported information,
         // even if the two statuses happen to agree right now.
         self.local_status = Some(status);
+        self.sync_completion_time();
     }
 
     fn effective_title(&self) -> Option<&SharedString> {
@@ -1864,6 +1892,7 @@ impl ToolCall {
                 self.local_status = None;
             }
         }
+        self.sync_completion_time();
     }
 
     pub fn diffs(&self) -> impl Iterator<Item = &Entity<Diff>> {
