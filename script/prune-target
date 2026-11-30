@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+
+# Reclaims disk space from `target/` without throwing away the dependency
+# builds that make incremental compiles fast. `cargo clean` deletes everything,
+# which costs a full rebuild (tens of minutes) and, in practice, is only useful
+# in CI. This script prunes what is cheap to regenerate and keeps the rest.
+#
+# Usage:
+#   script/prune-target                 # incremental and build-script dirs
+#                                       # older than 7 days
+#   script/prune-target --days 3        # ...older than 3 days
+#   script/prune-target --incremental   # every incremental dir
+#   script/prune-target --release       # release profiles (CI builds those)
+#   script/prune-target --all           # everything except `debug/deps`
+#   script/prune-target --dry-run       # report what would be removed
+#
+# `--release` also removes `dbg`, `release-fast` and `release-lite` because
+# release and benchmark binaries are produced by CI, and locally they are the
+# largest directories after `target/debug`.
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+days=7
+prune_incremental_older_than_days=true
+prune_all_incremental=false
+prune_release=false
+prune_all=false
+dry_run=false
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+    --days)
+        days=$2
+        shift 2
+        ;;
+    --incremental)
+        prune_all_incremental=true
+        prune_incremental_older_than_days=false
+        shift
+        ;;
+    --release)
+        prune_release=true
+        shift
+        ;;
+    --all)
+        prune_all=true
+        shift
+        ;;
+    --dry-run)
+        dry_run=true
+        shift
+        ;;
+    -h | --help)
+        sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+        exit 0
+        ;;
+    *)
+        echo "unknown argument: $1" >&2
+        exit 1
+        ;;
+    esac
+done
+
+if ! [[ -d target ]]; then
+    echo "target directory does not exist yet"
+    exit 0
+fi
+
+size_gb() {
+    echo "$(du -s "$1" 2>/dev/null | cut -f1 | awk '{ printf "%d", $1 / 1024 / 1024 }')"
+}
+
+before_gb=$(size_gb target)
+echo "target: ${before_gb}gb (free on disk: $(df -h . | awk 'NR==2 { print $4 }'))"
+
+remove() {
+    local path=$1
+    [[ -e "$path" ]] || return 0
+    local size
+    size=$(size_gb "$path")
+    if [[ ${size} -lt 1 ]]; then
+        return 0
+    fi
+    if [[ ${dry_run} == true ]]; then
+        echo "would remove ${path} (${size}gb)"
+    else
+        echo "removing ${path} (${size}gb)"
+        rm -rf "$path"
+    fi
+}
+
+if [[ ${prune_release} == true || ${prune_all} == true ]]; then
+    # `release-lite` is only kept for profiling experiments and is never
+    # produced by the release workflow.
+    for profile in release release-fast release-lite dbg; do
+        remove "target/${profile}"
+    done
+fi
+
+for incremental in target/*/incremental; do
+    [[ -d ${incremental} ]] || continue
+    if [[ ${prune_all_incremental} == true ]]; then
+        remove "${incremental}"
+    elif [[ ${prune_incremental_older_than_days} == true ]]; then
+        echo "pruning incremental dirs in ${incremental} older than ${days} days"
+        while IFS= read -r dir; do
+            remove "${dir}"
+        done < <(find "${incremental}" -mindepth 1 -maxdepth 1 -type d -mtime "+${days}")
+    fi
+done
+
+# Build script output is keyed by a hash that changes with the toolchain and with
+# every `build.rs` edit, and stale entries are never collected on their own. They
+# are cheap to regenerate for the handful of crates `cargo` still needs, so drop
+# the ones that have not been touched for a while.
+for build_dir in target/*/build; do
+    [[ -d ${build_dir} ]] || continue
+    echo "pruning build script output in ${build_dir} older than ${days} days"
+    while IFS= read -r dir; do
+        remove "${dir}"
+    done < <(find "${build_dir}" -mindepth 1 -maxdepth 1 -type d -mtime "+${days}")
+done
+
+if [[ ${prune_all} == true ]]; then
+    # Keep `debug/deps`: it holds the compiled dependencies and rebuilding it is
+    # the expensive part of a full debug build.
+    for entry in target/*; do
+        [[ ${entry} == "target/debug" || ${entry} == "target/CACHEDIR.TAG" ]] && continue
+        remove "${entry}"
+    done
+    while IFS= read -r entry; do
+        remove "${entry}"
+    done < <(find target/debug -mindepth 1 -maxdepth 1 ! -name deps)
+fi
+
+after_gb=$(size_gb target)
+echo "target: ${after_gb}gb (freed $((before_gb - after_gb))gb, free on disk: $(df -h . | awk 'NR==2 { print $4 }'))"
