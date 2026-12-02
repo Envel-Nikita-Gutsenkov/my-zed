@@ -4,6 +4,26 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.34
+
+### Agent
+
+- Made the agent conversation prefix **stable for prompt caching**. The
+  `keep_latest_read_per_path` savings pass used to rewrite older read results
+  every time a file was read again, which changed the conversation prefix and
+  invalidated the provider's prompt cache on the next request. Older reads are
+  now left untouched and only trimmed by the normal token budget, so repeated
+  file reads no longer cause the whole history to be re-billed at full price.
+- Added a **soft loop guard** for repeated tool calls. When the model issues the
+  same call with the same arguments and gets the same result several times in a
+  row, the repeat is answered with a tool error explaining that the result is
+  already in context, instead of running it again or cancelling the turn. A
+  warning is logged first; calls whose output changes (polling) are never
+  affected.
+- Added tiny **loop-guard counters** to the local usage database (one row per
+  day, not per event), so the effect of the guard can be reviewed later without
+  growing the database or writing logs.
+
 ## 1.31.0-my.27
 
 ### Agent

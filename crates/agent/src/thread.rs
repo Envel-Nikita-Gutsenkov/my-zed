@@ -4616,6 +4616,22 @@ impl Thread {
         this.update(cx, |this, cx| {
             // A cancelled turn can finish its tools after a successor has started.
             if &this.prompt_id == prompt_id {
+                let output = tool_result
+                    .output
+                    .as_ref()
+                    .map(|value| match value {
+                        serde_json::Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
+                if let Some(running_turn) = this.running_turn.as_mut() {
+                    record_tool_result(
+                        &mut running_turn.recent_tool_calls,
+                        &tool_result.tool_use_id,
+                        tool_result.is_error,
+                        &output,
+                    );
+                }
                 this.pending_message()
                     .tool_results
                     .insert(tool_result.tool_use_id.clone(), tool_result);
@@ -4932,6 +4948,60 @@ impl Thread {
         {
             sender.send_full(input);
             return None;
+        }
+
+        // Soft repetition guard. Models occasionally get stuck re-issuing the
+        // same call with identical arguments; running it again only duplicates
+        // output that is already in the conversation. Answering with a tool
+        // error (instead of cancelling the turn) lets the model change course
+        // or ask the user, and leaves all prior work intact.
+        let repeated_calls = match self.running_turn.as_mut() {
+            Some(running_turn) => {
+                let mut recent_tool_calls = std::mem::take(&mut running_turn.recent_tool_calls);
+                let repeated_calls = record_tool_call(
+                    &mut recent_tool_calls,
+                    &tool_use.name,
+                    &input.to_string(),
+                    &tool_use.id,
+                );
+                running_turn.recent_tool_calls = recent_tool_calls;
+                repeated_calls
+            }
+            None => 0,
+        };
+        if repeated_calls == REPEATED_TOOL_CALL_WARN_AT {
+            // Nudge, do not interfere: at this point the model may just be
+            // retrying after an error, so the call still runs.
+            log::info!(
+                "Tool {} returned the same result {repeated_calls} times in a row (identical call)",
+                tool_use.name
+            );
+            crate::db::record_loop_guard_event(cx, crate::db::LoopGuardEvent::Warning)
+                .detach_and_log_err(cx);
+        }
+        if repeated_calls >= REPEATED_TOOL_CALL_SKIP_AT {
+            log::info!(
+                "Skipping repeated tool call {}: {repeated_calls} identical calls in a row with the same result",
+                tool_use.name
+            );
+            crate::db::record_loop_guard_event(cx, crate::db::LoopGuardEvent::SkippedCall)
+                .detach_and_log_err(cx);
+            let content = format!(
+                "Skipped: this exact call was already run {repeated_calls} times in a row and \
+                 returned the same result every time. Repeating it cannot produce new \
+                 information. Read the existing result, try a different approach, or ask the \
+                 user how to proceed."
+            );
+            return Some(Task::ready((
+                owning_message_ix,
+                LanguageModelToolResult {
+                    tool_use_id: tool_use.id,
+                    tool_name: tool_use.name,
+                    is_error: true,
+                    content: vec![LanguageModelToolResultContent::Text(content.into())],
+                    output: None,
+                },
+            )));
         }
 
         log::debug!("Running tool {}", tool_use.name);
@@ -6320,6 +6390,92 @@ enum CompactionInsertion {
     Manual { marker_id: ClientUserMessageId },
 }
 
+/// Consecutive identical tool calls (same tool, same input, same result) after
+/// which a warning is logged. Kept low so stuck loops are visible in the log,
+/// and harmless on its own.
+const REPEATED_TOOL_CALL_WARN_AT: usize = 3;
+
+/// Consecutive identical tool calls (same tool, same input, same result) after
+/// which the duplicated call is answered with an error instead of being run
+/// again. Set well above any plausible retry-after-failure pattern so normal
+/// usage is never interrupted.
+const REPEATED_TOOL_CALL_SKIP_AT: usize = 6;
+
+/// A tool call issued in this turn, along with a hash of its result once it
+/// completed. Used by `record_tool_call` to detect the model re-issuing the same
+/// call and getting the same answer, which is what a stuck loop looks like.
+struct RecentToolCall {
+    name: SharedString,
+    arguments: SharedString,
+    tool_use_id: LanguageModelToolUseId,
+    result: Option<u64>,
+}
+
+/// Records a tool call and returns how many identical calls in a row preceded
+/// it. A call only extends the run when the previous one produced the same
+/// result, so polling a command whose output changes (or a legitimate retry
+/// after a failure) is never mistaken for a loop.
+fn record_tool_call(
+    recent_tool_calls: &mut Vec<RecentToolCall>,
+    tool_name: &str,
+    arguments: &str,
+    tool_use_id: &LanguageModelToolUseId,
+) -> usize {
+    let mut times_in_a_row = 0;
+    let mut expected_result = None;
+    for previous in recent_tool_calls.iter().rev() {
+        if previous.name.as_ref() != tool_name || previous.arguments.as_ref() != arguments {
+            break;
+        }
+        // A call still in flight (or one issued in the same batch) has no
+        // result yet; stop counting there so only confirmed repetitions count.
+        let Some(result) = previous.result else {
+            break;
+        };
+        if expected_result.is_some_and(|expected| expected != result) {
+            break;
+        }
+        expected_result = Some(result);
+        times_in_a_row += 1;
+    }
+
+    recent_tool_calls.push(RecentToolCall {
+        name: tool_name.into(),
+        arguments: arguments.into(),
+        tool_use_id: tool_use_id.clone(),
+        result: None,
+    });
+    let keep = REPEATED_TOOL_CALL_SKIP_AT + 1;
+    if recent_tool_calls.len() > keep {
+        recent_tool_calls.drain(..recent_tool_calls.len() - keep);
+    }
+
+    times_in_a_row
+}
+
+/// Records the outcome of a tool call so `record_tool_call` can tell a genuine
+/// loop (same call, same answer) from polling or a retry after a failure.
+fn record_tool_result(
+    recent_tool_calls: &mut [RecentToolCall],
+    tool_use_id: &LanguageModelToolUseId,
+    is_error: bool,
+    output: &str,
+) {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+    let mut hasher = DefaultHasher::new();
+    is_error.hash(&mut hasher);
+    output.hash(&mut hasher);
+    let result = hasher.finish();
+    if let Some(call) = recent_tool_calls
+        .iter_mut()
+        .rev()
+        .find(|call| &call.tool_use_id == tool_use_id)
+    {
+        call.result = Some(result);
+    }
+}
+
 struct RunningTurn {
     prompt_id: PromptId,
     /// Holds the task that handles agent interaction until the end of the turn.
@@ -6338,6 +6494,9 @@ struct RunningTurn {
     /// Senders for tools that support input streaming and have already been
     /// started but are still receiving input from the LLM.
     streaming_tool_inputs: HashMap<LanguageModelToolUseId, ToolInputSender>,
+    /// Tool calls issued in this turn, most recent last. Used by
+    /// `record_tool_call` to detect the model re-issuing the same call.
+    recent_tool_calls: Vec<RecentToolCall>,
 }
 
 impl RunningTurn {
@@ -6355,6 +6514,7 @@ impl RunningTurn {
             tools,
             cancellation_tx,
             streaming_tool_inputs: HashMap::default(),
+            recent_tool_calls: Vec::new(),
         }
     }
 
@@ -12202,5 +12362,88 @@ mod tests {
             );
             assert!(last_message.tool_results.contains_key(&tool_use_id));
         })
+    }
+}
+
+#[cfg(test)]
+mod loop_guard_tests {
+    use super::*;
+
+    fn call(tag: &str) -> (String, LanguageModelToolUseId) {
+        (
+            format!("{{\"path\":\"{tag}\"}}"),
+            LanguageModelToolUseId::from(tag),
+        )
+    }
+
+    /// Identical calls whose output never changes keep accumulating.
+    #[test]
+    fn identical_calls_with_identical_results_accumulate() {
+        let mut recent = Vec::new();
+        for attempt in 0..4 {
+            let (arguments, id) = call("same");
+            assert_eq!(
+                record_tool_call(&mut recent, "read_file", &arguments, &id),
+                attempt
+            );
+            record_tool_result(&mut recent, &id, false, "unchanged output");
+        }
+    }
+
+    /// A different call breaks the run, so alternating work never trips the guard.
+    #[test]
+    fn different_call_resets_the_run() {
+        let mut recent = Vec::new();
+        let (arguments_a, id_a) = call("a");
+        assert_eq!(
+            record_tool_call(&mut recent, "read_file", &arguments_a, &id_a),
+            0
+        );
+        record_tool_result(&mut recent, &id_a, false, "output a");
+
+        let (arguments_b, id_b) = call("b");
+        assert_eq!(
+            record_tool_call(&mut recent, "read_file", &arguments_b, &id_b),
+            0
+        );
+        record_tool_result(&mut recent, &id_b, false, "output b");
+    }
+
+    /// Polling the same call while the output keeps changing must never reach
+    /// the skip threshold, even if the count of identical calls grows.
+    #[test]
+    fn changing_results_are_not_a_loop() {
+        let mut recent = Vec::new();
+        for attempt in 0..20 {
+            let (arguments, id) = call("poll");
+            let times = record_tool_call(&mut recent, "read_file", &arguments, &id);
+            assert!(times < REPEATED_TOOL_CALL_SKIP_AT);
+            record_tool_result(&mut recent, &id, false, &format!("tick {attempt}"));
+        }
+    }
+
+    /// Same call *and* same output repeatedly is what we call stuck.
+    #[test]
+    fn identical_calls_and_results_become_stuck() {
+        let mut recent = Vec::new();
+        let mut last = 0;
+        for _ in 0..REPEATED_TOOL_CALL_SKIP_AT {
+            let (arguments, id) = call("stuck");
+            last = record_tool_call(&mut recent, "read_file", &arguments, &id);
+            record_tool_result(&mut recent, &id, false, "same output");
+        }
+        assert!(last >= REPEATED_TOOL_CALL_SKIP_AT - 1);
+    }
+
+    /// An error that changes between attempts (retry after failure) is not a loop.
+    #[test]
+    fn differing_errors_are_not_a_loop() {
+        let mut recent = Vec::new();
+        for attempt in 0..20 {
+            let (arguments, id) = call("retry");
+            let times = record_tool_call(&mut recent, "read_file", &arguments, &id);
+            assert!(times < REPEATED_TOOL_CALL_SKIP_AT);
+            record_tool_result(&mut recent, &id, true, &format!("error {attempt}"));
+        }
     }
 }

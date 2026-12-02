@@ -646,6 +646,20 @@ impl ThreadsDatabase {
             .and_then(|mut alter| alter())
             .ok();
 
+        // Aggregated per day, not per event: a handful of rows even after months
+        // of use, which keeps the instrumentation off the disk-growth budget.
+        connection
+            .exec(indoc! {"
+                CREATE TABLE IF NOT EXISTS loop_guard_events (
+                    day INTEGER PRIMARY KEY,
+                    warnings INTEGER NOT NULL DEFAULT 0,
+                    skipped_calls INTEGER NOT NULL DEFAULT 0
+                )
+            "})
+            .and_then(|mut create_table| create_table())
+            .map_err(|e| e.context("Failed to create loop_guard_events table"))
+            .log_err();
+
         const TOKEN_USAGE_RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
         let cutoff = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -656,6 +670,12 @@ impl ThreadsDatabase {
             .exec_bound::<i64>("DELETE FROM token_usage_events WHERE created_at < ?")
             .and_then(|mut delete| delete(cutoff))
             .map_err(|e| e.context("Failed to prune token_usage_events"))
+            .log_err();
+
+        connection
+            .exec_bound::<i64>("DELETE FROM loop_guard_events WHERE day < ?")
+            .and_then(|mut delete| delete(cutoff / SECONDS_PER_DAY))
+            .map_err(|e| e.context("Failed to prune loop_guard_events"))
             .log_err();
 
         let db = Self {
@@ -951,6 +971,37 @@ impl ThreadsDatabase {
         })
     }
 
+    pub fn record_loop_guard_event(&self, kind: LoopGuardEvent) -> Task<Result<()>> {
+        let connection = self.connection.clone();
+
+        self.executor.spawn(async move {
+            let connection = connection.lock();
+
+            let statement = match kind {
+                LoopGuardEvent::Warning => indoc! {"
+                    INSERT INTO loop_guard_events (day, warnings) VALUES (?, 1)
+                    ON CONFLICT(day) DO UPDATE SET warnings = warnings + 1
+                "},
+                LoopGuardEvent::SkippedCall => indoc! {"
+                    INSERT INTO loop_guard_events (day, skipped_calls) VALUES (?, 1)
+                    ON CONFLICT(day) DO UPDATE SET skipped_calls = skipped_calls + 1
+                "},
+            };
+
+            let day = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| (duration.as_secs() / SECONDS_PER_DAY as u64) as i64)
+                .unwrap_or_default();
+
+            connection
+                .exec_bound::<i64>(statement)
+                .and_then(|mut upsert| upsert(day))
+                .map_err(|e| e.context("Failed to record loop guard event"))?;
+
+            Ok(())
+        })
+    }
+
     pub fn record_token_usage_event(&self, event: TokenUsageEvent) -> Task<Result<()>> {
         let connection = self.connection.clone();
 
@@ -1211,6 +1262,27 @@ pub fn record_token_usage(cx: &mut App, event: TokenUsageEvent) -> Task<Result<(
         database.record_token_usage_event(event).await
     })
 }
+
+/// Outcome kinds recorded by the repeated-tool-call guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopGuardEvent {
+    /// The guard noticed a suspicious repetition and logged a warning.
+    Warning,
+    /// A duplicated tool call was answered with an error instead of being run.
+    SkippedCall,
+}
+
+/// Records a repeated-tool-call guard hit. Aggregated per day, so this stays
+/// a single tiny UPSERT even on a long session.
+pub fn record_loop_guard_event(cx: &mut App, kind: LoopGuardEvent) -> Task<Result<()>> {
+    let database = ThreadsDatabase::connect(cx);
+    cx.background_spawn(async move {
+        let database = database.await.map_err(|error| anyhow::anyhow!("{error}"))?;
+        database.record_loop_guard_event(kind).await
+    })
+}
+
+const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 
 /// Grouping dimensions available for the statistics breakdowns.
 #[derive(Clone, Copy, PartialEq, Eq)]
