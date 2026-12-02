@@ -4,7 +4,16 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
-## 1.31.0-my.35
+## 1.31.0-my.36
+
+### Agent
+
+- Made the default token-savings pass more conservative so it never forces the
+  model to re-read what it just looked at: `terminal`, `grep`, `diagnostics`,
+  `search_web` and `list_directory` results are no longer dropped as
+  "ephemeral", and old tool-call inputs are kept for more turns. Dropping those
+  results made the model repeat the same commands, which cost far more tokens
+  than the history it saved.
 
 ### Build
 
