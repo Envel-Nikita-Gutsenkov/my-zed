@@ -220,14 +220,13 @@ fn apply_token_savings(
 
     let recent_tool_start = cache_stable_recent_start(total_tool_turns, settings.keep_recent_turns);
     let old_tool_indices = &tool_message_indices[..recent_tool_start];
-    let recent_tool_indices = &tool_message_indices[recent_tool_start..];
     let recent_cutoff_index = tool_message_indices
         .get(recent_tool_start)
         .copied()
         .unwrap_or(request_messages.len());
 
     if settings.dedupe_repeated_tool_results {
-        dedupe_old_tool_results(request_messages, old_tool_indices, recent_tool_indices);
+        dedupe_old_tool_results(request_messages, old_tool_indices);
     }
 
     if settings.keep_latest_read_per_path {
@@ -336,6 +335,11 @@ fn apply_token_savings(
 /// request; quantizing it means most requests are a strict append of the
 /// previous one and only one request per quantum pays the full price.
 const CACHE_STABLE_QUANTUM_TURNS: usize = 8;
+
+/// Token quantum for `total_request_token_budget`. Same idea as
+/// `CACHE_STABLE_QUANTUM_TURNS`, but for the amount of text shed from old
+/// messages so the truncation point only moves once per quantum.
+const CACHE_STABLE_QUANTUM_TOKENS: u64 = 8 * 1024;
 
 /// Returns the index of the first message that a pass with `keep_recent_turns`
 /// should leave intact. For histories shorter than one quantum this is the exact
@@ -551,19 +555,14 @@ fn tool_result_key(tool_result: &LanguageModelToolResult) -> (Arc<str>, String) 
     (tool_result.tool_name.clone(), tool_result.text_contents())
 }
 
+/// Deduplicates only *within* the old region. The recent region is deliberately
+/// not consulted: a newly appended result that happens to repeat an old one must
+/// not rewrite that old message, because doing so would move the cached prefix.
 fn dedupe_old_tool_results(
     messages: &mut [LanguageModelRequestMessage],
     old_tool_indices: &[usize],
-    recent_tool_indices: &[usize],
 ) {
     let mut seen: HashSet<(Arc<str>, String)> = HashSet::default();
-    for &index in recent_tool_indices {
-        for content in &messages[index].content {
-            if let MessageContent::ToolResult(tool_result) = content {
-                seen.insert(tool_result_key(tool_result));
-            }
-        }
-    }
 
     for &index in old_tool_indices.iter().rev() {
         for content in &mut messages[index].content {
@@ -645,7 +644,11 @@ fn shrink_request_to_token_budget(
     if total_tokens <= budget_tokens {
         return;
     }
-    let mut excess_tokens = total_tokens - budget_tokens;
+    // Shedding the exact excess would move the truncation point on every turn
+    // and rewrite old messages, which invalidates the whole prompt cache. Round
+    // the amount up to a fixed grid so the point only moves once per step.
+    let mut excess_tokens = (total_tokens - budget_tokens).div_ceil(CACHE_STABLE_QUANTUM_TOKENS)
+        * CACHE_STABLE_QUANTUM_TOKENS;
 
     for message in request_messages.iter_mut().skip(1) {
         if excess_tokens == 0 {
