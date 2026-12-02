@@ -239,6 +239,10 @@ fn apply_token_savings(
     }
 
     if settings.ephemeral_tool_turns > 0 {
+        // Nothing is evicted until a full quantum of turns exists, otherwise the
+        // quantized boundary is 0 and every ephemeral result -- including the one
+        // the model just requested -- would be replaced by a marker, and the pass
+        // would rewrite the newest turn again on every subsequent request.
         let ephemeral_recent_start =
             cache_stable_recent_start(total_tool_turns, settings.ephemeral_tool_turns);
         drop_ephemeral_tool_outputs(
@@ -9345,6 +9349,40 @@ mod tests {
             } else {
                 assert_eq!(text, &format!("output {turn}"));
             }
+        }
+    }
+
+    #[test]
+    fn test_ephemeral_tool_outputs_keep_short_history_intact() {
+        // Below one quantum the quantized boundary is 0, which would otherwise
+        // replace every ephemeral result -- including the one the model just
+        // asked for -- with a marker.
+        let total_turns = CACHE_STABLE_QUANTUM_TURNS - 1;
+        let mut messages = vec![system_message()];
+        for turn in 0..total_turns {
+            messages.push(tool_result_message(
+                &format!("id{turn}"),
+                "list_directory",
+                &format!("entry {turn}"),
+            ));
+        }
+        let mut settings = savings_settings();
+        settings.ephemeral_tool_turns = 1;
+        settings.ephemeral_tools = vec!["list_directory".to_string()];
+        settings.old_tool_output_token_limit = 100_000;
+
+        apply_token_savings(&mut messages, &settings);
+
+        let texts: Vec<String> = messages
+            .iter()
+            .skip(1)
+            .map(|message| match &message.content[0] {
+                MessageContent::ToolResult(result) => result.text_contents(),
+                _ => String::new(),
+            })
+            .collect();
+        for (turn, text) in texts.iter().enumerate() {
+            assert_eq!(text, &format!("entry {turn}"));
         }
     }
 
