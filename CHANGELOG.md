@@ -4,6 +4,20 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.37
+
+### Agent
+
+- Made the conversation **append-only across requests**, which restores prompt
+  caching for providers that only reuse an unchanged prefix (DeepSeek and
+  `openai_compatible` endpoints like Command Code). Measured on the live endpoint:
+  appending a message keeps ~98 % of the input cache, while editing a message in
+  the middle drops it to 0 %. The token-savings passes used to move their
+  eviction boundary by one turn on every step, rewriting history mid-conversation
+  and forcing a full-price re-read of the whole prompt each time. All passes now
+  snap to one shared grid of tool turns, so history is rewritten rarely and the
+  prefix stays stable in between.
+
 ## 1.31.0-my.36
 
 ### Agent

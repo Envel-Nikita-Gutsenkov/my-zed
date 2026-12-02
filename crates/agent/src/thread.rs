@@ -211,9 +211,14 @@ fn apply_token_savings(
         .map(|(index, _)| index)
         .collect();
 
-    let recent_tool_start = tool_message_indices
-        .len()
-        .saturating_sub(settings.keep_recent_turns);
+    // Quantize the history boundary so every rewriting pass below keeps the
+    // same split for a run of consecutive turns. Providers only reuse their
+    // prompt cache for byte-identical prefixes; a boundary that slides by one
+    // on every appended tool result rewrites an old message on every request
+    // and produces 0% cache hits (measured against DeepSeek-style providers).
+    let total_tool_turns = tool_message_indices.len();
+
+    let recent_tool_start = cache_stable_recent_start(total_tool_turns, settings.keep_recent_turns);
     let old_tool_indices = &tool_message_indices[..recent_tool_start];
     let recent_tool_indices = &tool_message_indices[recent_tool_start..];
     let recent_cutoff_index = tool_message_indices
@@ -235,11 +240,13 @@ fn apply_token_savings(
     }
 
     if settings.ephemeral_tool_turns > 0 {
+        let ephemeral_recent_start =
+            cache_stable_recent_start(total_tool_turns, settings.ephemeral_tool_turns);
         drop_ephemeral_tool_outputs(
             request_messages,
             &tool_message_indices,
             &settings.ephemeral_tools,
-            settings.ephemeral_tool_turns,
+            ephemeral_recent_start,
         );
     }
 
@@ -276,9 +283,8 @@ fn apply_token_savings(
         // recent reasoning stays available; `strip_old_thinking_turns == 0`
         // falls back to `keep_recent_turns`.
         let thinking_cutoff_index = if settings.strip_old_thinking_turns > 0 {
-            let first_recent_tool = tool_message_indices
-                .len()
-                .saturating_sub(settings.strip_old_thinking_turns);
+            let first_recent_tool =
+                cache_stable_recent_start(total_tool_turns, settings.strip_old_thinking_turns);
             tool_message_indices
                 .get(first_recent_tool)
                 .copied()
@@ -312,12 +318,39 @@ fn apply_token_savings(
     }
 
     if settings.old_tool_use_input_turns > 0 {
-        omit_old_tool_use_inputs(request_messages, settings.old_tool_use_input_turns);
+        omit_old_tool_use_inputs(
+            request_messages,
+            total_tool_turns,
+            settings.old_tool_use_input_turns,
+        );
     }
 
     if settings.total_request_token_budget > 0 {
         shrink_request_to_token_budget(request_messages, settings.total_request_token_budget);
     }
+}
+
+/// Number of consecutive turns over which the history-rewriting passes keep
+/// the same boundary. Providers reuse their prompt cache only for byte-identical
+/// prefixes, so a boundary that moves on every turn destroys the cache on every
+/// request; quantizing it means most requests are a strict append of the
+/// previous one and only one request per quantum pays the full price.
+const CACHE_STABLE_QUANTUM_TURNS: usize = 8;
+
+/// Returns the index of the first message that a pass with `keep_recent_turns`
+/// should leave intact. For histories shorter than one quantum this is the exact
+/// sliding boundary; beyond that the shared grid `floor(total / quantum) * quantum`
+/// is used, so every pass derives its boundary from the same fixed grid value and
+/// all passes move together once per quantum instead of once per turn.
+fn cache_stable_recent_start(total: usize, keep_recent: usize) -> usize {
+    let quantum = CACHE_STABLE_QUANTUM_TURNS.max(1);
+    if total < quantum {
+        // Short histories are cheap and trimming them would only churn the
+        // prefix, so keep everything until the first quantum is reached.
+        return 0;
+    }
+    let grid = (total / quantum) * quantum;
+    grid.saturating_sub(keep_recent).min(total)
 }
 
 fn apply_per_tool_token_limits(
@@ -402,13 +435,11 @@ fn drop_ephemeral_tool_outputs(
     messages: &mut [LanguageModelRequestMessage],
     tool_message_indices: &[usize],
     ephemeral_tools: &[String],
-    ephemeral_tool_turns: usize,
+    recent_start: usize,
 ) {
     let ephemeral: HashSet<&str> = ephemeral_tools.iter().map(String::as_str).collect();
-    let total_turns = tool_message_indices.len();
     for (position, &index) in tool_message_indices.iter().enumerate() {
-        let age = total_turns.saturating_sub(position + 1);
-        if age < ephemeral_tool_turns {
+        if position >= recent_start {
             continue;
         }
         for content in &mut messages[index].content {
@@ -424,7 +455,11 @@ fn drop_ephemeral_tool_outputs(
     }
 }
 
-fn omit_old_tool_use_inputs(messages: &mut [LanguageModelRequestMessage], keep_turns: usize) {
+fn omit_old_tool_use_inputs(
+    messages: &mut [LanguageModelRequestMessage],
+    total_tool_turns: usize,
+    keep_turns: usize,
+) {
     let tool_use_indices: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -438,7 +473,12 @@ fn omit_old_tool_use_inputs(messages: &mut [LanguageModelRequestMessage], keep_t
         .map(|(index, _)| index)
         .collect();
 
-    let retain_start = tool_use_indices.len().saturating_sub(keep_turns);
+    // Share the grid with the other passes by deriving the boundary from the
+    // tool-result count rather than this pass's own tool-use count: the two
+    // counts differ by at most one for an in-flight turn, which is enough to
+    // land on a different grid cell and rewrite a message on an extra turn.
+    let retain_start =
+        cache_stable_recent_start(total_tool_turns, keep_turns).min(tool_use_indices.len());
     for &index in &tool_use_indices[..retain_start] {
         for content in &mut messages[index].content {
             let MessageContent::ToolUse(tool_use) = content else {
@@ -8660,6 +8700,41 @@ mod tests {
     use settings::LanguageModelProviderSetting;
     use std::sync::Arc;
 
+    #[test]
+    fn cache_stable_boundary_holds_still_between_grid_steps() {
+        // The trimmed prefix must not move on every new tool turn, otherwise the
+        // provider prefix cache is invalidated each step. It may only move when
+        // the total crosses the quantization grid.
+        let keep = 4;
+        let last = cache_stable_recent_start(24, keep);
+        for total in 24..32 {
+            let boundary = cache_stable_recent_start(total, keep);
+            assert_eq!(boundary, last, "boundary moved at total = {total}");
+        }
+        let stepped = cache_stable_recent_start(32, keep);
+        assert!(stepped >= last, "boundary must be monotonic");
+        assert_ne!(stepped, last, "boundary must advance at the grid step");
+    }
+
+    #[test]
+    fn cache_stable_boundary_is_monotonic_and_non_negative() {
+        for keep in [0usize, 1, 4, 6, 12] {
+            let mut previous = 0;
+            for total in 0..96 {
+                let boundary = cache_stable_recent_start(total, keep);
+                assert!(
+                    boundary >= previous,
+                    "non-monotonic at total = {total}, keep = {keep}"
+                );
+                assert!(
+                    boundary <= total,
+                    "boundary past end at total = {total}, keep = {keep}"
+                );
+                previous = boundary;
+            }
+        }
+    }
+
     #[gpui::test]
     async fn test_ensure_gitignore_entry_creates_file(cx: &mut TestAppContext) {
         use fs::FakeFs;
@@ -9144,8 +9219,13 @@ mod tests {
 
     #[test]
     fn test_strip_old_thinking_respects_thinking_turns() {
+        // The savings pass only rewrites the settled prefix on the cache-stability
+        // grid, so build a whole number of quanta: the boundary then lands exactly
+        // at `total - strip_old_thinking_turns`.
+        let total_turns = CACHE_STABLE_QUANTUM_TURNS * 2;
+        let keep_turns = 2;
         let mut messages = vec![system_message()];
-        for turn in 0..5 {
+        for turn in 0..total_turns {
             messages.push(thinking_message(&format!("think {turn}")));
             messages.push(tool_result_message(
                 &format!("id{turn}"),
@@ -9156,7 +9236,7 @@ mod tests {
 
         let mut settings = savings_settings();
         settings.strip_old_thinking = true;
-        settings.strip_old_thinking_turns = 2;
+        settings.strip_old_thinking_turns = keep_turns;
 
         apply_token_savings(&mut messages, &settings);
 
@@ -9169,10 +9249,10 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(
-            thinking_texts,
-            vec!["think 3".to_string(), "think 4".to_string()]
-        );
+        let expected: Vec<String> = ((total_turns - keep_turns)..total_turns)
+            .map(|turn| format!("think {turn}"))
+            .collect();
+        assert_eq!(thinking_texts, expected);
     }
 
     #[test]
@@ -9229,8 +9309,10 @@ mod tests {
 
     #[test]
     fn test_ephemeral_tool_outputs_drop_after_turns() {
+        let total_turns = CACHE_STABLE_QUANTUM_TURNS * 2;
+        let keep_turns = 2;
         let mut messages = vec![system_message()];
-        for turn in 0..5 {
+        for turn in 0..total_turns {
             messages.push(tool_result_message(
                 &format!("id{turn}"),
                 "terminal",
@@ -9238,8 +9320,10 @@ mod tests {
             ));
         }
         let mut settings = savings_settings();
-        settings.ephemeral_tool_turns = 2;
+        settings.ephemeral_tool_turns = keep_turns;
         settings.ephemeral_tools = vec!["terminal".to_string()];
+        // Isolate the ephemeral pass: keep the output-truncation pass out of the way.
+        settings.old_tool_output_token_limit = 100_000;
 
         apply_token_savings(&mut messages, &settings);
 
@@ -9251,11 +9335,14 @@ mod tests {
                 _ => String::new(),
             })
             .collect();
-        assert_eq!(texts[0], EPHEMERAL_TOOL_OUTPUT_OMITTED_MARKER);
-        assert_eq!(texts[1], EPHEMERAL_TOOL_OUTPUT_OMITTED_MARKER);
-        assert_eq!(texts[2], EPHEMERAL_TOOL_OUTPUT_OMITTED_MARKER);
-        assert_eq!(texts[3], "output 3");
-        assert_eq!(texts[4], "output 4");
+        let boundary = total_turns - keep_turns;
+        for (turn, text) in texts.iter().enumerate() {
+            if turn < boundary {
+                assert_eq!(text, EPHEMERAL_TOOL_OUTPUT_OMITTED_MARKER);
+            } else {
+                assert_eq!(text, &format!("output {turn}"));
+            }
+        }
     }
 
     #[test]
@@ -9264,15 +9351,29 @@ mod tests {
         // Rewriting a message that was already sent invalidates the provider's
         // prompt cache for everything after it, so the most recent turn is left
         // alone even when it repeats a path.
-        let mut messages = vec![
-            system_message(),
-            tool_use_message("a", "read_file", json!({ "path": "/tmp/file.rs" })),
-            tool_result_message("a", "read_file", "old contents"),
-            tool_use_message("c", "read_file", json!({ "path": "/tmp/file.rs" })),
-            tool_result_message("c", "read_file", "middle contents"),
-            tool_use_message("b", "read_file", json!({ "path": "/tmp/file.rs" })),
-            tool_result_message("b", "read_file", "new contents"),
-        ];
+        let total_turns = CACHE_STABLE_QUANTUM_TURNS * 2;
+        let mut messages = vec![system_message()];
+        // The first two reads repeat a path inside the settled region; the rest
+        // use unique paths so they cannot be deduped.
+        for turn in 0..total_turns {
+            let path = if turn < 2 {
+                "/tmp/file.rs".to_string()
+            } else {
+                format!("/tmp/file_{turn}.rs")
+            };
+            messages.push(tool_use_message(
+                &format!("id{turn}"),
+                "read_file",
+                json!({ "path": path }),
+            ));
+            messages.push(tool_result_message(
+                &format!("id{turn}"),
+                "read_file",
+                &format!("contents {turn}"),
+            ));
+        }
+        let last_result_index = messages.len() - 1;
+
         let mut settings = savings_settings();
         settings.keep_latest_read_per_path = true;
         settings.keep_recent_turns = 1;
@@ -9282,26 +9383,21 @@ mod tests {
 
         apply_token_savings(&mut messages, &settings);
 
+        let result_text = |message: &LanguageModelRequestMessage| match &message.content[0] {
+            MessageContent::ToolResult(result) => result.text_contents(),
+            _ => String::new(),
+        };
+
+        // turn 0 is the older duplicate of `/tmp/file.rs` inside the settled
+        // region, so it is collapsed to the marker.
+        assert_eq!(result_text(&messages[2]), DUPLICATE_READ_MARKER);
+        // turn 1 is the latest read of that path inside the settled region and
+        // keeps its body.
+        assert_eq!(result_text(&messages[4]), "contents 1");
+        // The most recent turn is never rewritten.
         assert_eq!(
-            match &messages[2].content[0] {
-                MessageContent::ToolResult(result) => result.text_contents(),
-                _ => String::new(),
-            },
-            DUPLICATE_READ_MARKER
-        );
-        assert_eq!(
-            match &messages[4].content[0] {
-                MessageContent::ToolResult(result) => result.text_contents(),
-                _ => String::new(),
-            },
-            "middle contents"
-        );
-        assert_eq!(
-            match &messages[6].content[0] {
-                MessageContent::ToolResult(result) => result.text_contents(),
-                _ => String::new(),
-            },
-            "new contents"
+            result_text(&messages[last_result_index]),
+            format!("contents {}", total_turns - 1)
         );
     }
 
@@ -9332,17 +9428,23 @@ mod tests {
 
     #[test]
     fn test_old_tool_output_truncation() {
-        let mut messages = vec![
-            system_message(),
-            tool_result_message("a", "terminal", &"x".repeat(1000)),
-            tool_result_message("b", "terminal", "recent"),
-        ];
+        let total_turns = CACHE_STABLE_QUANTUM_TURNS * 2;
+        let mut messages = vec![system_message()];
+        messages.push(tool_result_message("a", "terminal", &"x".repeat(1000)));
+        for turn in 1..total_turns {
+            messages.push(tool_result_message(
+                &format!("id{turn}"),
+                "terminal",
+                "recent",
+            ));
+        }
         let mut settings = savings_settings();
         settings.keep_recent_turns = 1;
         settings.old_tool_output_token_limit = 10;
 
         apply_token_savings(&mut messages, &settings);
 
+        // The first result sits in the settled region and is truncated.
         assert!(match &messages[1].content[0] {
             MessageContent::ToolResult(result) => {
                 result
@@ -9351,8 +9453,9 @@ mod tests {
             }
             _ => false,
         });
+        // The most recent turn keeps its body.
         assert_eq!(
-            match &messages[2].content[0] {
+            match &messages[messages.len() - 1].content[0] {
                 MessageContent::ToolResult(result) => result.text_contents(),
                 _ => String::new(),
             },
