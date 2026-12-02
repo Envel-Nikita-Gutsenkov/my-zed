@@ -19,7 +19,10 @@ use std::{
 use anyhow::{Context as _, Result};
 
 /// Migration backups older than this are deleted, keeping the newest one.
-const BACKUP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// A backup is only useful to recover from a migration that just ran, so a
+/// couple of days is plenty; they are full copies of the thread database and
+/// can be tens of megabytes each.
+const BACKUP_MAX_AGE: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 /// Hang traces and crash reports older than this are deleted.
 const TRACE_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// Downloaded update archives and their extraction trees in Zed's cache
@@ -124,8 +127,8 @@ fn trim_rotated_log_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Migration backups are named `<name>.backup-<unix-seconds>`. We only need the
-/// most recent one as a safety net, so drop the rest once they are old enough.
+/// Migration backups are named `<name>.backup-<unix-seconds>`. Only the newest
+/// one is kept as a safety net, and only while it is recent.
 fn prune_migration_backups(data_dir: &Path) -> Result<()> {
     let entries = match fs::read_dir(data_dir) {
         Ok(entries) => entries,
@@ -152,16 +155,25 @@ fn prune_migration_backups(data_dir: &Path) -> Result<()> {
     }
 
     backups.sort_by_key(|(stamp, _)| *stamp);
-    let stale = backups.len().saturating_sub(1);
-    for (stamp, path) in backups.into_iter().take(stale) {
-        if is_older_than_unix_seconds(stamp, BACKUP_MAX_AGE)
-            && let Err(error) = remove_recursively(&path)
-        {
+    let newest = backups.pop();
+    for (_, path) in backups {
+        if let Err(error) = remove_recursively(&path) {
             log::debug!(
                 "disk cleanup: failed to remove {}: {error:#}",
                 path.display()
             );
         }
+    }
+    // The newest backup is only worth keeping while a recent migration could
+    // still need it.
+    if let Some((stamp, path)) = newest
+        && is_older_than_unix_seconds(stamp, BACKUP_MAX_AGE)
+        && let Err(error) = remove_recursively(&path)
+    {
+        log::debug!(
+            "disk cleanup: failed to remove {}: {error:#}",
+            path.display()
+        );
     }
     Ok(())
 }

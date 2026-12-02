@@ -436,8 +436,19 @@ fn main() {
     }
 
     let session_id = Uuid::new_v4().to_string();
+    let cleanup_executor = app.background_executor().clone();
     app.background_executor()
-        .spawn(async move { disk_cleanup::run() })
+        .spawn({
+            let executor = cleanup_executor;
+            async move {
+                loop {
+                    disk_cleanup::run();
+                    executor
+                        .timer(std::time::Duration::from_secs(6 * 60 * 60))
+                        .await;
+                }
+            }
+        })
         .detach();
     let session = app.background_executor().spawn(Session::new(
         session_id.clone(),
