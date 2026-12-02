@@ -182,8 +182,15 @@ pub struct AutoCompactSettings {
 
 /// Tools whose results are cheap to re-run, so their older output can be
 /// dropped from the request instead of being kept in context forever.
-const EPHEMERAL_TOOLS_BY_DEFAULT: &[&str] =
-    &["terminal", "grep", "find_path", "diagnostics", "fetch"];
+const EPHEMERAL_TOOLS_BY_DEFAULT: &[&str] = &[
+    "terminal",
+    "grep",
+    "find_path",
+    "diagnostics",
+    "fetch",
+    "list_directory",
+    "search_web",
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TokenSavingsSettings {

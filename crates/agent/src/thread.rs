@@ -226,7 +226,12 @@ fn apply_token_savings(
     }
 
     if settings.keep_latest_read_per_path {
-        keep_latest_read_per_path(request_messages, &tool_message_indices, &read_paths);
+        keep_latest_read_per_path(
+            request_messages,
+            &tool_message_indices,
+            &read_paths,
+            recent_cutoff_index,
+        );
     }
 
     if settings.ephemeral_tool_turns > 0 {
@@ -358,13 +363,23 @@ fn read_file_paths_by_tool_use_id(
 }
 
 fn keep_latest_read_per_path(
-    messages: &mut [LanguageModelRequestMessage],
+    request_messages: &mut [LanguageModelRequestMessage],
     tool_message_indices: &[usize],
     read_paths: &HashMap<LanguageModelToolUseId, String>,
+    recent_cutoff_index: usize,
 ) {
     let mut seen_paths: HashSet<String> = HashSet::default();
+    // Only reads that are themselves already out of the recent window may
+    // supersede one another. If the newest read of a path sits in the recent
+    // window, the older read is left alone: the recent window is part of the
+    // cached prefix and its contents must not influence what older messages
+    // look like, or every new read would rewrite history and invalidate the
+    // provider's prompt cache.
     for &index in tool_message_indices.iter().rev() {
-        for content in &mut messages[index].content {
+        if index >= recent_cutoff_index {
+            continue;
+        }
+        for content in &mut request_messages[index].content {
             let MessageContent::ToolResult(tool_result) = content else {
                 continue;
             };
@@ -9085,15 +9100,25 @@ mod tests {
 
     #[test]
     fn test_keep_latest_read_per_path() {
+        // Reads are only deduped inside the settled part of the conversation.
+        // Rewriting a message that was already sent invalidates the provider's
+        // prompt cache for everything after it, so the most recent turn is left
+        // alone even when it repeats a path.
         let mut messages = vec![
             system_message(),
             tool_use_message("a", "read_file", json!({ "path": "/tmp/file.rs" })),
             tool_result_message("a", "read_file", "old contents"),
+            tool_use_message("c", "read_file", json!({ "path": "/tmp/file.rs" })),
+            tool_result_message("c", "read_file", "middle contents"),
             tool_use_message("b", "read_file", json!({ "path": "/tmp/file.rs" })),
             tool_result_message("b", "read_file", "new contents"),
         ];
         let mut settings = savings_settings();
         settings.keep_latest_read_per_path = true;
+        settings.keep_recent_turns = 1;
+        // Keep old read bodies so the duplicate marker is what the assertions
+        // observe, rather than the blanket omission applied at a 0 limit.
+        settings.old_tool_output_token_limit = 10_000;
 
         apply_token_savings(&mut messages, &settings);
 
@@ -9106,6 +9131,13 @@ mod tests {
         );
         assert_eq!(
             match &messages[4].content[0] {
+                MessageContent::ToolResult(result) => result.text_contents(),
+                _ => String::new(),
+            },
+            "middle contents"
+        );
+        assert_eq!(
+            match &messages[6].content[0] {
                 MessageContent::ToolResult(result) => result.text_contents(),
                 _ => String::new(),
             },
