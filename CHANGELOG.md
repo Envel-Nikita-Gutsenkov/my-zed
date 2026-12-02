@@ -4,6 +4,14 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.35
+
+### Build
+
+- Clarified the `resources.log_file_size_limit_mb` setting: `0` keeps the small
+  built-in cap (about 2 000 lines per log file), and larger values are clamped
+  to that as a sane upper bound instead of letting logs grow to gigabytes.
+
 ## 1.31.0-my.34
 
 ### Agent

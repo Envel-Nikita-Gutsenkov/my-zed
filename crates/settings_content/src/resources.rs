@@ -27,7 +27,7 @@ pub struct ResourcesSettingsContent {
     pub history_samples: Option<usize>,
     /// Cap on the size of the rotating log file, in megabytes. The value is
     /// applied when settings load and on change. `0` keeps the built-in
-    /// default (1 MB).
+    /// default (256 KB, roughly 2000 log lines).
     ///
     /// Default: 0
     pub log_file_size_limit_mb: Option<u64>,
