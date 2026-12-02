@@ -25,6 +25,7 @@ use serde::Deserialize;
 use settings::Settings;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 use ui::IconName;
 
 use crate::provider::api_compatible::{
@@ -112,83 +113,97 @@ impl OpenAiCompatibleLanguageModelProvider {
     }
 
     /// Fetches `GET {api_url}/models` in the background and stores any model
-    /// ids that settings do not already configure. Runs once per provider
-    /// instance, so restart (or re-auth) picks up new upstream models.
+    /// ids that settings do not already configure. Retries for a while so a
+    /// provider configured at startup is picked up once the API key and the
+    /// network become available, then stops.
     fn spawn_model_discovery(&self, cx: &mut App) {
         let http_client = self.http_client.clone();
         let state = self.state.clone();
         let discovered_models = self.discovered_models.clone();
         let provider_name = self.name.clone();
         cx.spawn(async move |cx| {
-            // Entities are always readable from the foreground executor; a
-            // missing model or key simply means there is nothing to discover
-            // yet, and a later settings change will retry.
-            let Some(config) = state.read_with(cx, |state, _cx| {
-                let settings = &state.settings;
-                if !settings.discover_models || settings.api_url.is_empty() {
-                    return None;
+            // Discovery is kicked off once when the provider is created, which
+            // usually happens before the user has entered an API key and before
+            // the network is reachable, so it retries with a delay instead of
+            // giving up on the first failure.
+            const RETRY_DELAY: Duration = Duration::from_secs(60);
+            const MAX_ATTEMPTS: usize = 20;
+            for attempt in 0..MAX_ATTEMPTS {
+                if attempt > 0 {
+                    cx.background_executor().timer(RETRY_DELAY).await;
                 }
-                Some((
-                    settings.api_url.clone(),
-                    state.api_key_state.key(&settings.api_url),
-                    settings.custom_headers.clone(),
-                    settings
-                        .available_models
-                        .iter()
-                        .map(|model| model.name.clone())
-                        .collect::<HashSet<_>>(),
-                    settings
-                        .available_models
-                        .iter()
-                        .map(|model| model.max_tokens)
-                        .max()
-                        .unwrap_or(128_000),
-                ))
-            }) else {
-                return;
-            };
-            let (api_url, api_key, custom_headers, known, default_max_tokens) = config;
-            let Some(api_key) = api_key else {
-                log::debug!("Skipping model discovery for {provider_name}: no API key configured");
-                return;
-            };
-
-            let models_url = format!("{api_url}/models");
-            let fetched = cx
-                .background_spawn({
-                    let api_url = api_url.clone();
-                    async move {
-                        fetch_discovered_models(
-                            http_client,
-                            api_url,
-                            Some(api_key.to_string()),
-                            custom_headers,
-                            known,
-                            default_max_tokens,
-                        )
-                        .await
+                // Entities are always readable from the foreground executor; a
+                // missing key simply means there is nothing to discover yet.
+                let config = state.read_with(cx, |state, _cx| {
+                    let settings = &state.settings;
+                    if !settings.discover_models || settings.api_url.is_empty() {
+                        return None;
                     }
-                })
-                .await;
-
-            let models = match fetched {
-                Ok(models) => models,
-                Err(error) => {
-                    log::debug!("Model discovery for {provider_name} failed: {error:#}");
+                    Some((
+                        settings.api_url.clone(),
+                        state.api_key_state.key(&settings.api_url),
+                        settings.custom_headers.clone(),
+                        settings
+                            .available_models
+                            .iter()
+                            .map(|model| model.name.clone())
+                            .collect::<HashSet<_>>(),
+                        settings
+                            .available_models
+                            .iter()
+                            .map(|model| model.max_tokens)
+                            .max()
+                            .unwrap_or(128_000),
+                    ))
+                });
+                let Some((api_url, api_key, custom_headers, known, default_max_tokens)) = config
+                else {
                     return;
+                };
+                let Some(api_key) = api_key else {
+                    log::debug!("Waiting for an API key to discover models for {provider_name}");
+                    continue;
+                };
+
+                let models_url = format!("{api_url}/models");
+                let fetched = cx
+                    .background_spawn({
+                        let api_url = api_url.clone();
+                        let http_client = http_client.clone();
+                        async move {
+                            fetch_discovered_models(
+                                http_client,
+                                api_url,
+                                Some(api_key.to_string()),
+                                custom_headers,
+                                known,
+                                default_max_tokens,
+                            )
+                            .await
+                        }
+                    })
+                    .await;
+
+                let models = match fetched {
+                    Ok(models) => models,
+                    Err(error) => {
+                        log::debug!("Model discovery for {provider_name} failed: {error:#}");
+                        continue;
+                    }
+                };
+                let discovered_count = models.len();
+                {
+                    let mut discovered = discovered_models
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *discovered = models;
                 }
-            };
-            let discovered_count = models.len();
-            {
-                let mut discovered = discovered_models
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *discovered = models;
+                log::info!(
+                    "Discovered {discovered_count} models for {provider_name} from {models_url}"
+                );
+                state.update(cx, |_, cx| cx.notify());
+                return;
             }
-            log::info!(
-                "Discovered {discovered_count} models for {provider_name} from {models_url}"
-            );
-            state.update(cx, |_, cx| cx.notify());
         })
         .detach();
     }
