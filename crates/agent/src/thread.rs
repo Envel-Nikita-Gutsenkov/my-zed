@@ -9584,20 +9584,56 @@ mod tests {
             settings.ephemeral_tool_turns = 1;
             settings.ephemeral_tools = vec!["terminal".into(), "grep".into()];
             settings.old_tool_output_token_limit = 4;
+            settings.dedupe_repeated_tool_results = true;
+            settings.keep_latest_read_per_path = true;
+            settings.old_tool_use_input_turns = 1;
+            settings.strip_old_thinking = true;
 
             let total_results = CACHE_STABLE_QUANTUM_TURNS * 4;
             let mut history = vec![system_message()];
             for index in 0..total_results {
-                history.push(tool_use_message(
-                    &format!("call{index}"),
-                    "terminal",
-                    serde_json::json!({ "command": "ls" }),
-                ));
-                history.push(tool_result_message(
-                    &format!("call{index}"),
-                    "terminal",
-                    &format!("result {index} {}", "x".repeat(60)),
-                ));
+                match index % 3 {
+                    // Repeated reads of the same path exercise
+                    // `keep_latest_read_per_path`.
+                    0 => {
+                        history.push(tool_use_message(
+                            &format!("call{index}"),
+                            "read_file",
+                            serde_json::json!({ "path": "src/main.rs" }),
+                        ));
+                        history.push(tool_result_message(
+                            &format!("call{index}"),
+                            "read_file",
+                            &format!("contents {index} {}", "y".repeat(60)),
+                        ));
+                    }
+                    // Identical command output exercises result deduping.
+                    1 => {
+                        history.push(tool_use_message(
+                            &format!("call{index}"),
+                            "terminal",
+                            serde_json::json!({ "command": "echo hi" }),
+                        ));
+                        history.push(tool_result_message(
+                            &format!("call{index}"),
+                            "terminal",
+                            &format!("hi {}", "z".repeat(60)),
+                        ));
+                    }
+                    // Unique output exercises ephemeral eviction and truncation.
+                    _ => {
+                        history.push(tool_use_message(
+                            &format!("call{index}"),
+                            "grep",
+                            serde_json::json!({ "regex": "x" }),
+                        ));
+                        history.push(tool_result_message(
+                            &format!("call{index}"),
+                            "grep",
+                            &format!("match {index} {}", "w".repeat(60)),
+                        ));
+                    }
+                }
             }
 
             let mut previous: Option<(usize, Vec<String>)> = None;
