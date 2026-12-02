@@ -160,9 +160,7 @@ impl State {
                 let fs = fs.clone();
                 let cache_path = cache_path.clone();
                 background
-                    .spawn(async move {
-                        load_cached_catalog(fs.as_ref(), &cache_path).await
-                    })
+                    .spawn(async move { load_cached_catalog(fs.as_ref(), &cache_path).await })
                     .await
             };
             if let Ok(Some((catalog, _))) = &loaded {
@@ -234,19 +232,14 @@ impl State {
                 let executor_for_fetch = executor.clone();
                 let (results, stored) = executor
                     .spawn(async move {
-                        let catalog =
-                            fetch_model_catalog(http_client, executor_for_fetch).await;
+                        let catalog = fetch_model_catalog(http_client, executor_for_fetch).await;
                         let results = catalog_results(catalog.as_ref().map(String::as_str));
                         let stored = if results.iter().all(|(_, result)| result.is_ok())
                             && let Ok(catalog) = catalog
                         {
                             Some(
-                                store_cached_catalog(
-                                    fs.as_ref(),
-                                    cache_path_for_fetch,
-                                    catalog,
-                                )
-                                .await,
+                                store_cached_catalog(fs.as_ref(), cache_path_for_fetch, catalog)
+                                    .await,
                             )
                         } else {
                             None

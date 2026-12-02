@@ -136,7 +136,6 @@ impl VoiceInputSettingsContent {
         self.chunk_secs.unwrap_or(DEFAULT_CHUNK_SECS)
     }
 
-
     pub fn context_chars(&self) -> usize {
         self.context_chars.unwrap_or(DEFAULT_CONTEXT_CHARS)
     }

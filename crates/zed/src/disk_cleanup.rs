@@ -44,7 +44,8 @@ pub fn run() {
     }
     // Older builds persisted dictation audio here; the current implementation
     // keeps everything in memory, so anything left on disk is dead weight.
-    if let Err(error) = remove_legacy_voice_recordings(&paths::data_dir().join("voice-recordings")) {
+    if let Err(error) = remove_legacy_voice_recordings(&paths::data_dir().join("voice-recordings"))
+    {
         log::debug!("disk cleanup: failed to prune voice recordings: {error:#}");
     }
     if let Err(error) = prune_update_artifacts(paths::temp_dir()) {
@@ -93,7 +94,10 @@ fn prune_stale_voice_temp_files() -> Result<()> {
             continue;
         }
         if let Err(error) = fs::remove_file(&path) {
-            log::debug!("disk cleanup: failed to remove {}: {error:#}", path.display());
+            log::debug!(
+                "disk cleanup: failed to remove {}: {error:#}",
+                path.display()
+            );
         }
     }
     Ok(())
@@ -153,7 +157,10 @@ fn prune_migration_backups(data_dir: &Path) -> Result<()> {
         if is_older_than_unix_seconds(stamp, BACKUP_MAX_AGE)
             && let Err(error) = remove_recursively(&path)
         {
-            log::debug!("disk cleanup: failed to remove {}: {error:#}", path.display());
+            log::debug!(
+                "disk cleanup: failed to remove {}: {error:#}",
+                path.display()
+            );
         }
     }
     Ok(())
@@ -167,7 +174,9 @@ fn prune_update_artifacts(cache_dir: &Path) -> Result<()> {
     let entries = match fs::read_dir(cache_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", cache_dir.display())),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", cache_dir.display()));
+        }
     };
 
     for entry in entries {
@@ -192,7 +201,10 @@ fn prune_update_artifacts(cache_dir: &Path) -> Result<()> {
         if age > UPDATE_ARTIFACT_MAX_AGE
             && let Err(error) = remove_recursively(&path)
         {
-            log::debug!("disk cleanup: failed to remove {}: {error:#}", path.display());
+            log::debug!(
+                "disk cleanup: failed to remove {}: {error:#}",
+                path.display()
+            );
         }
     }
     Ok(())
@@ -218,7 +230,10 @@ fn prune_old_files(dir: &Path, max_age: Duration) -> Result<()> {
         if age > max_age
             && let Err(error) = remove_recursively(&path)
         {
-            log::debug!("disk cleanup: failed to remove {}: {error:#}", path.display());
+            log::debug!(
+                "disk cleanup: failed to remove {}: {error:#}",
+                path.display()
+            );
         }
     }
     Ok(())

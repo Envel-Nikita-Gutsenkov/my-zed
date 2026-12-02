@@ -30,7 +30,6 @@ use ui::{
 };
 use ui_input::InputField;
 
-
 use crate::AllLanguageModelSettings;
 
 const OLLAMA_DOWNLOAD_URL: &str = "https://ollama.com/download";

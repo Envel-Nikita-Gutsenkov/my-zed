@@ -1,6 +1,7 @@
 use agent_client_protocol::v2::schema as acp;
 use agent_settings::AgentSettings;
 use anyhow::Result;
+use futures::AsyncReadExt as _;
 use gpui::{App, AppContext as _, Entity, SharedString, Task};
 use language_model::LanguageModelToolResultContent;
 use parking_lot::Mutex;
@@ -9,7 +10,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use std::collections::{BTreeSet, HashMap};
-use futures::AsyncReadExt as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

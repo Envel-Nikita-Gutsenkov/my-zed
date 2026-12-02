@@ -156,7 +156,10 @@ impl Totals {
         if prompt == 0 {
             0
         } else {
-            self.cache_read.saturating_mul(100).checked_div(prompt).unwrap_or(0)
+            self.cache_read
+                .saturating_mul(100)
+                .checked_div(prompt)
+                .unwrap_or(0)
         }
     }
 }
@@ -188,7 +191,10 @@ impl DisplayRow {
         if prompt == 0 {
             0
         } else {
-            self.cache_read.saturating_mul(100).checked_div(prompt).unwrap_or(0)
+            self.cache_read
+                .saturating_mul(100)
+                .checked_div(prompt)
+                .unwrap_or(0)
         }
     }
 }

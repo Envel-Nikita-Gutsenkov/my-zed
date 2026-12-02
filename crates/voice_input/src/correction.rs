@@ -102,13 +102,25 @@ fn is_plausible(original: &str, corrected: &str) -> bool {
     }
     // Corrections stay a single block of prose; extra lines mean the model
     // answered instead of rewriting.
-    if !original.contains('\n') && corrected.lines().filter(|line| !line.trim().is_empty()).count() > 1
+    if !original.contains('\n')
+        && corrected
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count()
+            > 1
     {
         return false;
     }
     // Refusals and prefaces are the usual way a model breaks the contract.
     const PREFACES: [&str; 8] = [
-        "Sure", "Here is", "Here's", "Of course", "Certainly", "Конечно", "Вот", "Готово",
+        "Sure",
+        "Here is",
+        "Here's",
+        "Of course",
+        "Certainly",
+        "Конечно",
+        "Вот",
+        "Готово",
     ];
     !PREFACES
         .iter()
@@ -158,7 +170,10 @@ mod tests {
     #[test]
     fn normal_rewrite_is_kept() {
         assert_eq!(
-            apply("надо переделать голосовой ввод", "Надо переделать голосовой ввод."),
+            apply(
+                "надо переделать голосовой ввод",
+                "Надо переделать голосовой ввод."
+            ),
             "Надо переделать голосовой ввод."
         );
     }

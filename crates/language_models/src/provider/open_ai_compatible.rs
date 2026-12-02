@@ -7,8 +7,6 @@ use gpui::{App, AppContext, AsyncApp, Entity, Task};
 use http_client::{
     AsyncBody, CustomHeaders, HttpClient, Method, Request as HttpRequest, RequestBuilderExt as _,
 };
-use serde::Deserialize;
-use std::sync::Mutex;
 use language_model::chat_completion::ChatCompletionEventMapper;
 use language_model::{
     AuthenticateError, IconOrSvg, LanguageModel, LanguageModelClient, LanguageModelCompletionError,
@@ -23,8 +21,10 @@ use open_ai::{
     responses::{Request as ResponseRequest, StreamEvent as ResponsesStreamEvent, stream_response},
     stream_completion,
 };
+use serde::Deserialize;
 use settings::Settings;
 use std::sync::Arc;
+use std::sync::Mutex;
 use ui::IconName;
 
 use crate::provider::api_compatible::{
@@ -149,9 +149,7 @@ impl OpenAiCompatibleLanguageModelProvider {
             };
             let (api_url, api_key, custom_headers, known, default_max_tokens) = config;
             let Some(api_key) = api_key else {
-                log::debug!(
-                    "Skipping model discovery for {provider_name}: no API key configured"
-                );
+                log::debug!("Skipping model discovery for {provider_name}: no API key configured");
                 return;
             };
 
@@ -484,7 +482,6 @@ struct ModelListEntry {
     #[serde(default, rename = "type")]
     r#type: Option<String>,
 }
-
 
 /// Fetches the provider's model catalog and reduces it to the identifiers we
 /// do not already know about from settings. Runs off the foreground executor.

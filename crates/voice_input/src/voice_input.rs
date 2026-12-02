@@ -23,12 +23,12 @@ use anyhow::Result;
 use gpui::{App, BackgroundExecutor, Task};
 use http_client::HttpClient;
 
-pub use correction::{apply as apply_correction, prompt as correction_prompt};
 pub use catalog::{
     CLOUD_PRESETS, CloudPreset, DEFAULT_CLOUD_PRESET, DEFAULT_LOCAL_MODEL, Download, LOCAL_MODELS,
     LocalEngine, LocalModelDef, cloud_preset, is_downloaded, is_downloaded_by_id, local_model,
     model_dir, models_dir, resolve_binary, whisper_binary,
 };
+pub use correction::{apply as apply_correction, prompt as correction_prompt};
 pub use downloads::{ModelDownload, ModelDownloadStatus};
 pub use downloads::{
     cancel as cancel_model_download, cancel_whisper_install, delete as delete_model_download,
