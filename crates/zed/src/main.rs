@@ -1,6 +1,7 @@
 // Disable command line from opening on release mode
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod disk_cleanup;
 mod migrate_from_zed;
 mod reliability;
 mod watcher_debug;
@@ -337,6 +338,9 @@ fn main() {
         return;
     }
 
+    // Keep roughly two thousand log lines on disk. The default one megabyte
+    // cap is around ten times that, and the rotated file doubles it.
+    zlog::set_max_file_size_bytes(256 * 1024);
     zlog::init();
 
     if stdout_is_a_pty() {
@@ -432,6 +436,9 @@ fn main() {
     }
 
     let session_id = Uuid::new_v4().to_string();
+    app.background_executor()
+        .spawn(async move { disk_cleanup::run() })
+        .detach();
     let session = app.background_executor().spawn(Session::new(
         session_id.clone(),
         KeyValueStore::from_app_db(&app_db),

@@ -19,7 +19,7 @@ use language_model::{
 use settings::{Settings, SettingsStore};
 use std::sync::{Arc, LazyLock};
 use ui::IconName;
-use util::ResultExt;
+
 
 use anthropic::completion::collect_compaction_result;
 pub use anthropic::completion::{AnthropicEventMapper, AnthropicPromptCacheMode, into_anthropic};
@@ -143,7 +143,12 @@ impl State {
                     result.as_ref().err().map(|error| format!("{error:#}"));
             })
             .ok();
-            result.log_err();
+            // Missing credentials or a stopped local server is a normal state, not a
+            // failure worth an ERROR line on every startup; the error is surfaced in
+            // the provider settings UI via `last_fetch_models_error`.
+            if let Err(error) = &result {
+                log::debug!("failed to fetch model list: {error:#}");
+            }
         });
         self.fetch_models_task.replace(task);
     }

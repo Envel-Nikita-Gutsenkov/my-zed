@@ -4125,8 +4125,16 @@ impl Project {
         match event {
             BufferEvent::ReloadNeeded => {
                 if !self.is_via_collab() {
-                    self.reload_buffers([buffer.clone()].into_iter().collect(), true, cx)
-                        .detach_and_log_err(cx);
+                    let reload =
+                        self.reload_buffers([buffer.clone()].into_iter().collect(), true, cx);
+                    cx.spawn(async move |_, _| {
+                        // Reloads are frequently superseded by a newer reload (or cancelled
+                        // when the buffer closes), which surfaces as a oneshot cancellation.
+                        if let Err(error) = reload.await {
+                            log::debug!("Failed to reload buffer: {error:#}");
+                        }
+                    })
+                    .detach();
                 }
             }
             BufferEvent::Operation {

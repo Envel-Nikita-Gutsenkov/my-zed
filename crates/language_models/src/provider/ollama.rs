@@ -29,7 +29,7 @@ use ui::{
     ButtonLike, ButtonLink, ConfiguredApiCard, Divider, List, ListBulletItem, Tooltip, prelude::*,
 };
 use ui_input::InputField;
-use util::ResultExt;
+
 
 use crate::AllLanguageModelSettings;
 
@@ -197,7 +197,11 @@ impl State {
                     result.as_ref().err().map(|error| format!("{error:#}"));
             })
             .ok();
-            result.log_err();
+            // Ollama not running is an expected state, not a Zed error: the
+            // failure is already surfaced in the provider settings UI.
+            if let Err(error) = &result {
+                log::debug!("failed to fetch Ollama models: {error:#}");
+            }
         });
         self.fetch_model_task.replace(task);
     }

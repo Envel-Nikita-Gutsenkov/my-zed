@@ -156,7 +156,7 @@ impl Totals {
         if prompt == 0 {
             0
         } else {
-            self.cache_read.saturating_mul(100) / prompt
+            self.cache_read.saturating_mul(100).checked_div(prompt).unwrap_or(0)
         }
     }
 }
@@ -188,7 +188,7 @@ impl DisplayRow {
         if prompt == 0 {
             0
         } else {
-            self.cache_read.saturating_mul(100) / prompt
+            self.cache_read.saturating_mul(100).checked_div(prompt).unwrap_or(0)
         }
     }
 }
@@ -311,7 +311,7 @@ impl TokenUsagePage {
             }
 
             rows.retain(|row| row.total() > 0);
-            rows.sort_by(|a, b| b.total().cmp(&a.total()));
+            rows.sort_by_key(|row| std::cmp::Reverse(row.total()));
             rows.truncate(200);
 
             let mut totals = Totals::default();

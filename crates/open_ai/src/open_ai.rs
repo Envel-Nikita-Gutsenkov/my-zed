@@ -878,9 +878,20 @@ impl MessageContent {
 }
 
 impl From<Vec<MessagePart>> for MessageContent {
-    fn from(mut parts: Vec<MessagePart>) -> Self {
-        if let [MessagePart::Text { text }] = parts.as_mut_slice() {
-            MessageContent::Plain(std::mem::take(text))
+    fn from(parts: Vec<MessagePart>) -> Self {
+        // Some providers reject array-shaped content for tool and system roles,
+        // so collapse text-only parts into a single string.
+        if parts
+            .iter()
+            .all(|part| matches!(part, MessagePart::Text { .. }))
+        {
+            let mut text = String::new();
+            for part in parts {
+                if let MessagePart::Text { text: part_text } = part {
+                    text.push_str(&part_text);
+                }
+            }
+            MessageContent::Plain(text)
         } else {
             MessageContent::Multipart(parts)
         }

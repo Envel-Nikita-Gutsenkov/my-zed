@@ -1401,7 +1401,7 @@
       "rate_limit_cooldown_secs": 300,
       "allow_mcp_delegation": true,
       "auto_fallback": true,
-      "fallback_clis": ["opencode", "commandcode"],
+      "fallback_clis": ["opencode", "commandcode", "cline"],
     },
     // When enabled, show voting thumbs for feedback on agent edits.
     "enable_feedback": true,
@@ -1884,8 +1884,9 @@
     "sample_interval_secs": 2,
     // Number of samples in the graph.
     "history_samples": 60,
-    // Cap for the rotating log file in MB (0 = built-in 1 MB default).
-    "log_file_size_limit_mb": 2,
+    // Cap for the rotating log file in MB. `0` keeps the built-in cap of
+    // roughly 2 000 lines, which is what normal use should need.
+    "log_file_size_limit_mb": 0,
     // Seconds between background attempts to return unused heap pages to the
     // OS. Requires the mimalloc allocator (opt-in `mimalloc` feature) or glibc;
     // 0 disables it.
@@ -2944,6 +2945,61 @@
               "parallel_tool_calls": false,
               "prompt_cache_key": true,
               "chat_completions": true,
+            },
+          },
+        ],
+      },
+
+      "Cline": {
+        "api_url": "https://api.cline.bot/api/v1",
+        "custom_headers": {
+          "X-Response-Format": "openai",
+        },
+        "available_models": [
+          {
+            "name": "anthropic/claude-sonnet-5.5",
+            "display_name": "Claude Sonnet 5.5 (Cline)",
+            "max_tokens": 200000,
+            "max_output_tokens": 64000,
+            "capabilities": {
+              "tools": true,
+              "images": true,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": true,
+              "chat_completions": true,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
+            },
+          },
+          {
+            "name": "openai/gpt-6.2-sol-pro",
+            "display_name": "GPT-6.2 Sol Pro (Cline)",
+            "max_tokens": 400000,
+            "max_output_tokens": 128000,
+            "capabilities": {
+              "tools": true,
+              "images": true,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": true,
+              "chat_completions": true,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
+            },
+          },
+          {
+            "name": "deepseek/deepseek-v4.1-flash-1017",
+            "display_name": "DeepSeek V4.1 Flash (Cline)",
+            "max_tokens": 1000000,
+            "max_output_tokens": 32000,
+            "reasoning_effort": "low",
+            "capabilities": {
+              "tools": true,
+              "images": false,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": true,
+              "chat_completions": true,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
             },
           },
         ],

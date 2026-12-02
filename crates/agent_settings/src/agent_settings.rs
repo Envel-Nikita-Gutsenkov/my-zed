@@ -313,7 +313,11 @@ impl Default for SupervisorSettings {
             rate_limit_cooldown_secs: 300,
             allow_mcp_delegation: true,
             auto_fallback: true,
-            fallback_clis: vec!["opencode".to_string(), "commandcode".to_string()],
+            fallback_clis: vec![
+                "opencode".to_string(),
+                "commandcode".to_string(),
+                "cline".to_string(),
+            ],
         }
     }
 }

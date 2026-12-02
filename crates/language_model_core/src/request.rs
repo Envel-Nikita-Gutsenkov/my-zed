@@ -151,6 +151,24 @@ pub enum LanguageModelToolResultContent {
     Image(LanguageModelImage),
 }
 
+impl LanguageModelToolResultContent {
+    /// Most OpenAI-compatible APIs reject multipart or image content in `tool`
+    /// messages and require a plain string, so tool results are flattened here.
+    pub fn flatten_to_text(content: &[Self]) -> String {
+        let mut text = String::new();
+        for part in content {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            match part {
+                Self::Text(part) => text.push_str(part),
+                Self::Image(_) => text.push_str("[image omitted: tool results only support text]"),
+            }
+        }
+        text
+    }
+}
+
 impl<'de> Deserialize<'de> for LanguageModelToolResultContent {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -470,6 +488,7 @@ pub enum CompletionIntent {
     InlineAssist,
     TerminalInlineAssist,
     GenerateGitCommitMessage,
+    VoiceInputCorrection,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

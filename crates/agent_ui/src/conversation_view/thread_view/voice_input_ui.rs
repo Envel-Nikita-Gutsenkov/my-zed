@@ -5,6 +5,7 @@
 //! model menu) lives here.
 
 use super::*;
+use gpui::AsyncWindowContext;
 
 /// A short status line shown inside the composer.
 ///
@@ -605,8 +606,11 @@ impl ThreadView {
         let streaming = insertion.streaming();
         let trailing_space = insertion.trailing_space();
         let auto_submit = insertion.auto_submit();
-        let retain_audio = content.retain_audio();
         let context_chars = content.context_chars();
+        let correction = content.correction();
+        // Correcting the transcript needs the whole text, so streaming insertion
+        // has to wait until the last chunk is transcribed and corrected.
+        let streaming = streaming && !correction.is_enabled();
         let keychain_endpoint = voice_input::keychain_endpoint(&settings);
         let client = cx.http_client();
         let executor = cx.background_executor().clone();
@@ -666,13 +670,17 @@ impl ThreadView {
                 }
             }
 
+            if failure.is_none() && correction.is_enabled() && !take.transcript.is_empty() {
+                take.transcript =
+                    correct_voice_transcript(take.transcript.clone(), correction, cx).await;
+            }
+
             this.update_in(cx, |this, window, cx| {
                 this.finish_voice_take(
                     take,
                     streaming,
                     trailing_space,
                     auto_submit,
-                    retain_audio,
                     failure,
                     window,
                     cx,
@@ -690,7 +698,6 @@ impl ThreadView {
         streaming: bool,
         trailing_space: bool,
         auto_submit: bool,
-        retain_audio: bool,
         failure: Option<anyhow::Error>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -722,24 +729,13 @@ impl ThreadView {
 
         match failure {
             Some(error) => {
-                // Persist the audio that was not transcribed yet so it survives a
-                // restart, and keep it in memory for an in-session retry.
-                let remaining = &take.chunks[take.next.min(total)..];
-                let saved_note = match voice_input::save_recordings(remaining) {
-                    Ok(paths) if !paths.is_empty() => {
-                        format!(" Audio saved to {}.", paths[0].display())
-                    }
-                    Ok(_) => String::new(),
-                    Err(error) => {
-                        log::warn!("voice input: could not save audio: {error:#}");
-                        String::new()
-                    }
-                };
+                // The audio stays in memory only; nothing is written to disk. Retry
+                // continues from the first chunk that was not transcribed.
                 self.last_voice_take = Some(take);
                 self.set_voice_notice(
                     VoiceNotice::error(format!(
-                        "Transcribed {completed} of {total} parts, then stopped: {error:#}.{saved_note} \
-                         The recorded audio is kept, so Retry continues from the same place."
+                        "Transcribed {completed} of {total} parts, then stopped: {error:#}. \
+                         The recording is kept in memory, so Retry continues from the same place."
                     ))
                     .with_retry(),
                     cx,
@@ -748,9 +744,6 @@ impl ThreadView {
             None => {
                 if streaming && trailing_space && !take.transcript.is_empty() {
                     self.insert_voice_text(" ", window, cx);
-                }
-                if retain_audio {
-                    voice_input::save_recordings(&take.chunks).log_err();
                 }
                 self.last_voice_take = None;
                 if take.transcript.is_empty() && completed > 0 {
@@ -866,5 +859,80 @@ impl ThreadView {
     fn set_voice_notice(&mut self, notice: VoiceNotice, cx: &mut Context<Self>) {
         self.voice_notice = Some(notice);
         cx.notify();
+    }
+}
+
+/// Runs the finished transcript through the inline assistant model when
+/// correction is enabled, falling back to the raw text on any failure.
+///
+/// The model is asked only to fix punctuation and mis-heard words, so a wrong
+/// or slow model can never block dictation from being inserted.
+async fn correct_voice_transcript(
+    raw: String,
+    mode: voice_input::VoiceInputCorrection,
+    cx: &mut AsyncWindowContext,
+) -> String {
+    if !mode.is_enabled() || raw.trim().is_empty() {
+        return raw;
+    }
+
+    let request = cx.update(|_, cx| {
+        let registry = LanguageModelRegistry::global(cx);
+        let registry = registry.read(cx);
+        let model = registry.inline_assistant_model()?;
+        let provider = registry.provider_for_model(&model).ok()?;
+        Some((model, provider))
+    });
+    let Ok(Some((model, provider))) = request else {
+        return raw;
+    };
+
+    let Some(prompt) = voice_input::correction_prompt(mode, &raw) else {
+        return raw;
+    };
+    let request = language_model::LanguageModelRequest {
+        thread_id: None,
+        prompt_cache_key: None,
+        prompt_id: None,
+        intent: Some(language_model::CompletionIntent::VoiceInputCorrection),
+        messages: vec![language_model::LanguageModelRequestMessage {
+            role: language_model::Role::User,
+            content: vec![prompt.into()],
+            cache: false,
+            reasoning_details: None,
+        }],
+        tools: Vec::new(),
+        tool_choice: None,
+        stop: Vec::new(),
+        temperature: Some(0.0),
+        thinking_allowed: false,
+        ..Default::default()
+    };
+
+    let corrected = match provider.stream_completion_text(&model, request, cx).await {
+        Ok(mut stream) => {
+            let mut text = String::new();
+            use futures::StreamExt as _;
+            while let Some(chunk) = stream.stream.next().await {
+                match chunk {
+                    Ok(chunk) => text.push_str(&chunk),
+                    Err(error) => {
+                        log::debug!("dictation correction stream failed: {error}");
+                        return raw;
+                    }
+                }
+            }
+            text
+        }
+        Err(error) => {
+            log::debug!("dictation correction request failed: {error}");
+            return raw;
+        }
+    };
+
+    if corrected.trim().is_empty() {
+        raw
+    } else {
+        voice_input::apply_correction(&raw, &corrected)
     }
 }

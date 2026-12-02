@@ -203,6 +203,11 @@ impl WriteToolTest {
                 sandboxing: false,
                 is_linux: cfg!(target_os = "linux"),
                 is_windows: cfg!(target_os = "windows"),
+                todo_log: false,
+                supervisor_mode: false,
+                supervisor_backend_label: None,
+                supervisor_model: None,
+                supervisor_mcp_servers: Vec::new(),
             };
             let templates = Templates::new();
             template.render(&templates)?

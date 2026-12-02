@@ -1,8 +1,14 @@
 use anyhow::Result;
+use collections::HashSet;
 use credentials_provider::CredentialsProvider;
-use futures::{FutureExt, StreamExt, future::BoxFuture};
+use futures::{AsyncReadExt, FutureExt, StreamExt, future::BoxFuture};
 use gpui::{App, AppContext, AsyncApp, Entity, Task};
-use http_client::{CustomHeaders, HttpClient};
+
+use http_client::{
+    AsyncBody, CustomHeaders, HttpClient, Method, Request as HttpRequest, RequestBuilderExt as _,
+};
+use serde::Deserialize;
+use std::sync::Mutex;
 use language_model::chat_completion::ChatCompletionEventMapper;
 use language_model::{
     AuthenticateError, IconOrSvg, LanguageModel, LanguageModelClient, LanguageModelCompletionError,
@@ -36,6 +42,7 @@ pub struct OpenAiCompatibleSettings {
     pub api_url: String,
     pub available_models: Vec<AvailableModel>,
     pub custom_headers: CustomHeaders,
+    pub discover_models: bool,
 }
 
 impl ApiCompatibleProviderSettings for OpenAiCompatibleSettings {
@@ -52,6 +59,10 @@ pub struct OpenAiCompatibleLanguageModelProvider {
     http_client: Arc<dyn HttpClient>,
     state: Entity<State>,
     request_limiters: ModelRateLimiters,
+    /// Models reported by the endpoint's `/models` route, refreshed in the
+    /// background when `discover_models` is enabled. Configured models always
+    /// take precedence over these.
+    discovered_models: Arc<Mutex<Vec<AvailableModel>>>,
 }
 
 impl OpenAiCompatibleLanguageModelProvider {
@@ -72,18 +83,116 @@ impl OpenAiCompatibleLanguageModelProvider {
             cx,
         );
 
-        Self {
+        let provider = Self {
             id: id.clone().into(),
             name: id.into(),
             http_client,
             state,
             request_limiters: ModelRateLimiters::default(),
-        }
+            discovered_models: Arc::new(Mutex::new(Vec::new())),
+        };
+        provider.spawn_model_discovery(cx);
+        provider
     }
 
-    /// Every model this provider offers, in settings order.
-    fn available_models<'a>(&self, cx: &'a App) -> &'a [AvailableModel] {
-        &self.state.read(cx).settings.available_models
+    /// Every model this provider offers: configured models first, then any
+    /// extra ones discovered from the endpoint.
+    fn available_models(&self, cx: &App) -> Vec<AvailableModel> {
+        let mut models = self.state.read(cx).settings.available_models.clone();
+        let discovered = self
+            .discovered_models
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for model in discovered.iter() {
+            if !models.iter().any(|existing| existing.name == model.name) {
+                models.push(model.clone());
+            }
+        }
+        models
+    }
+
+    /// Fetches `GET {api_url}/models` in the background and stores any model
+    /// ids that settings do not already configure. Runs once per provider
+    /// instance, so restart (or re-auth) picks up new upstream models.
+    fn spawn_model_discovery(&self, cx: &mut App) {
+        let http_client = self.http_client.clone();
+        let state = self.state.clone();
+        let discovered_models = self.discovered_models.clone();
+        let provider_name = self.name.clone();
+        cx.spawn(async move |cx| {
+            // Entities are always readable from the foreground executor; a
+            // missing model or key simply means there is nothing to discover
+            // yet, and a later settings change will retry.
+            let Some(config) = state.read_with(cx, |state, _cx| {
+                let settings = &state.settings;
+                if !settings.discover_models || settings.api_url.is_empty() {
+                    return None;
+                }
+                Some((
+                    settings.api_url.clone(),
+                    state.api_key_state.key(&settings.api_url),
+                    settings.custom_headers.clone(),
+                    settings
+                        .available_models
+                        .iter()
+                        .map(|model| model.name.clone())
+                        .collect::<HashSet<_>>(),
+                    settings
+                        .available_models
+                        .iter()
+                        .map(|model| model.max_tokens)
+                        .max()
+                        .unwrap_or(128_000),
+                ))
+            }) else {
+                return;
+            };
+            let (api_url, api_key, custom_headers, known, default_max_tokens) = config;
+            let Some(api_key) = api_key else {
+                log::debug!(
+                    "Skipping model discovery for {provider_name}: no API key configured"
+                );
+                return;
+            };
+
+            let models_url = format!("{api_url}/models");
+            let fetched = cx
+                .background_spawn({
+                    let api_url = api_url.clone();
+                    async move {
+                        fetch_discovered_models(
+                            http_client,
+                            api_url,
+                            Some(api_key.to_string()),
+                            custom_headers,
+                            known,
+                            default_max_tokens,
+                        )
+                        .await
+                    }
+                })
+                .await;
+
+            let models = match fetched {
+                Ok(models) => models,
+                Err(error) => {
+                    log::debug!("Model discovery for {provider_name} failed: {error:#}");
+                    return;
+                }
+            };
+            let discovered_count = models.len();
+            {
+                let mut discovered = discovered_models
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *discovered = models;
+            }
+            log::info!(
+                "Discovered {discovered_count} models for {provider_name} from {models_url}"
+            );
+            state.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     fn language_model(&self, model: &AvailableModel) -> LanguageModel {
@@ -124,9 +233,8 @@ impl OpenAiCompatibleLanguageModelProvider {
         cx: &App,
     ) -> Result<AvailableModel, LanguageModelCompletionError> {
         self.available_models(cx)
-            .iter()
+            .into_iter()
             .find(|available| available.name == model.id.0.as_ref())
-            .cloned()
             .ok_or_else(|| unavailable_error(model))
     }
 
@@ -362,6 +470,109 @@ impl LanguageModelClient for OpenAiCompatibleLanguageModelProvider {
             .boxed()
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ModelListResponse {
+    #[serde(default)]
+    data: Vec<ModelListEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelListEntry {
+    id: String,
+    #[serde(default, rename = "type")]
+    r#type: Option<String>,
+}
+
+
+/// Fetches the provider's model catalog and reduces it to the identifiers we
+/// do not already know about from settings. Runs off the foreground executor.
+async fn discover_model_ids(
+    client: Arc<dyn HttpClient>,
+    api_url: String,
+    api_key: Option<String>,
+    extra_headers: CustomHeaders,
+    known: HashSet<String>,
+) -> Result<Vec<String>, LanguageModelCompletionError> {
+    let uri = format!("{}/models", api_url.trim_end_matches('/'));
+    let mut request_builder = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header("Accept", "application/json");
+    if let Some(api_key) = api_key.as_deref().filter(|key| !key.is_empty()) {
+        request_builder = request_builder.header("Authorization", format!("Bearer {api_key}"));
+    }
+    request_builder = request_builder.extra_headers(&extra_headers);
+
+    let request = request_builder
+        .body(AsyncBody::default())
+        .map_err(|error| LanguageModelCompletionError::Other(anyhow::anyhow!(error)))?;
+    let mut response = client
+        .send(request)
+        .await
+        .map_err(|error| LanguageModelCompletionError::Other(anyhow::anyhow!(error)))?;
+
+    if !response.status().is_success() {
+        return Err(LanguageModelCompletionError::Other(anyhow::anyhow!(
+            "model discovery failed with status {}",
+            response.status()
+        )));
+    }
+
+    let mut body = String::new();
+    response
+        .body_mut()
+        .read_to_string(&mut body)
+        .await
+        .map_err(|error| LanguageModelCompletionError::Other(anyhow::anyhow!(error)))?;
+
+    let response: ModelListResponse = serde_json::from_str(&body)
+        .map_err(|error| LanguageModelCompletionError::Other(anyhow::anyhow!(error)))?;
+
+    Ok(response
+        .data
+        .into_iter()
+        .filter(|model| {
+            model
+                .r#type
+                .as_deref()
+                .is_none_or(|model_type| model_type == "language")
+        })
+        .map(|model| model.id)
+        .filter(|id| !known.contains(id))
+        .collect())
+}
+
+/// Turns discovered model identifiers into usable models. Context windows are
+/// unknown here, so the caller supplies a default that is derived from the
+/// configured models.
+fn discovered_models(ids: Vec<String>, default_max_tokens: u64) -> Vec<AvailableModel> {
+    ids.into_iter()
+        .map(|id| AvailableModel {
+            display_name: Some(id.clone()),
+            name: id,
+            max_tokens: default_max_tokens,
+            max_output_tokens: None,
+            max_completion_tokens: None,
+            reasoning_effort: None,
+            capabilities: Default::default(),
+        })
+        .collect()
+}
+
+/// Fetches the provider's catalog and returns the models not already known to
+/// settings. Called from `fetch_models` off the foreground executor.
+async fn fetch_discovered_models(
+    client: Arc<dyn HttpClient>,
+    api_url: String,
+    api_key: Option<String>,
+    extra_headers: CustomHeaders,
+    known: HashSet<String>,
+    default_max_tokens: u64,
+) -> Result<Vec<AvailableModel>, LanguageModelCompletionError> {
+    let ids = discover_model_ids(client, api_url, api_key, extra_headers, known).await?;
+    Ok(discovered_models(ids, default_max_tokens))
 }
 
 fn default_thinking_reasoning_effort(model: &AvailableModel) -> Option<open_ai::ReasoningEffort> {

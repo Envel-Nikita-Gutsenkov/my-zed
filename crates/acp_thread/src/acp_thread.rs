@@ -1951,7 +1951,15 @@ impl ToolCall {
                 }
             })
             .ok()??;
-        let buffer = buffer.await.log_err()?;
+        let buffer = match buffer.await {
+            Ok(buffer) => buffer,
+            // Tool call locations routinely point at binary files or files that have
+            // since disappeared; neither is an error worth surfacing.
+            Err(error) => {
+                log::debug!("Failed to open buffer for tool call location: {error:#}");
+                return None;
+            }
+        };
         let position = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
             if let Some(line) = location.line {

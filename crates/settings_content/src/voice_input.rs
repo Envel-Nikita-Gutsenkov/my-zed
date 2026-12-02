@@ -71,12 +71,6 @@ pub struct VoiceInputSettingsContent {
     ///
     /// Default: 120
     pub chunk_secs: Option<u64>,
-    /// Keep the recorded audio on disk in `<data dir>/voice-recordings`.
-    /// Audio from a failed transcription is always saved, regardless of this
-    /// setting, so nothing that was spoken is lost.
-    ///
-    /// Default: false
-    pub retain_audio: Option<bool>,
     /// How many characters of the previous transcript to send as a hint for the
     /// next chunk, so a long dictation keeps its context and spelling across
     /// chunk boundaries. `0` disables cross-chunk context.
@@ -95,6 +89,12 @@ pub struct VoiceInputSettingsContent {
     pub silence_threshold: Option<f32>,
     /// How the transcript is inserted into the editor.
     pub insertion: Option<VoiceInputInsertion>,
+    /// Post-process the finished transcript with the inline assistant model to
+    /// fix punctuation, casing and obvious recognition slips. Runs before the
+    /// text is inserted, so it applies whether or not streaming is enabled.
+    ///
+    /// Default: light
+    pub correction: Option<VoiceInputCorrection>,
     /// Settings for the `cloud` engine.
     pub cloud: Option<VoiceInputCloudSettingsContent>,
     /// Settings for the `local` engine.
@@ -136,12 +136,13 @@ impl VoiceInputSettingsContent {
         self.chunk_secs.unwrap_or(DEFAULT_CHUNK_SECS)
     }
 
-    pub fn retain_audio(&self) -> bool {
-        self.retain_audio.unwrap_or(false)
-    }
 
     pub fn context_chars(&self) -> usize {
         self.context_chars.unwrap_or(DEFAULT_CONTEXT_CHARS)
+    }
+
+    pub fn correction(&self) -> VoiceInputCorrection {
+        self.correction.unwrap_or_default()
     }
 
     pub fn silence_timeout_secs(&self) -> u64 {
@@ -211,6 +212,27 @@ impl VoiceInputInsertion {
 
     pub fn streaming(&self) -> bool {
         self.streaming.unwrap_or(true)
+    }
+}
+
+/// How much post-processing to apply to a finished transcript.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceInputCorrection {
+    /// Insert the raw transcript.
+    Off,
+    /// Fix casing, punctuation, filler words and obvious recognition slips.
+    #[default]
+    Light,
+    /// Additionally rephrase for readability while preserving meaning.
+    Full,
+}
+
+impl VoiceInputCorrection {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
     }
 }
 
@@ -470,7 +492,7 @@ mod tests {
         assert_eq!(content.max_duration_secs(), DEFAULT_MAX_DURATION_SECS);
         assert_eq!(content.min_duration_ms(), DEFAULT_MIN_DURATION_MS);
         assert_eq!(content.chunk_secs(), DEFAULT_CHUNK_SECS);
-        assert!(!content.retain_audio());
+
         assert_eq!(content.context_chars(), DEFAULT_CONTEXT_CHARS);
         assert_eq!(content.silence_timeout_secs(), DEFAULT_SILENCE_TIMEOUT_SECS);
         assert_eq!(content.silence_threshold(), DEFAULT_SILENCE_THRESHOLD);
@@ -502,7 +524,7 @@ mod tests {
                 "max_duration_secs": 30,
                 "min_duration_ms": 500,
                 "chunk_secs": 45,
-                "retain_audio": true,
+
                 "context_chars": 50,
                 "silence_timeout_secs": 2,
                 "silence_threshold": 0.05,
@@ -545,7 +567,7 @@ mod tests {
         assert_eq!(content.max_duration_secs(), 30);
         assert_eq!(content.min_duration_ms(), 500);
         assert_eq!(content.chunk_secs(), 45);
-        assert!(content.retain_audio());
+
         assert_eq!(content.context_chars(), 50);
         assert_eq!(content.silence_timeout_secs(), 2);
         assert_eq!(content.silence_threshold(), 0.05);

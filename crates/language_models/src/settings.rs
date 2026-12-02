@@ -187,6 +187,7 @@ impl settings::Settings for AllLanguageModelSettings {
                                 value.custom_headers,
                                 &[],
                             ),
+                            discover_models: value.discover_models.unwrap_or(false),
                         },
                     )
                 })

@@ -341,8 +341,8 @@ async fn run_whisper_cpp(
 
     if !output.status.success() {
         anyhow::bail!(
-            "whisper.cpp failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "{}",
+            describe_failure("whisper.cpp", binary, model_path, wav_path, &output)
         );
     }
 
@@ -376,14 +376,63 @@ async fn run_sherpa_onnx(
 
     if !output.status.success() {
         anyhow::bail!(
-            "sherpa-onnx failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "{}",
+            describe_failure("sherpa-onnx", binary, model_dir, wav_path, &output)
         );
     }
 
     Ok(parse_sherpa_output(&String::from_utf8_lossy(
         &output.stdout,
     )))
+}
+
+/// Builds a diagnostic message for a failed transcription process.
+///
+/// The binaries report most errors on stderr, but a missing model or an
+/// unreadable WAV can produce an empty stderr and a non-zero exit code, which
+/// used to surface as the useless "failed: .". Include the exit status, the
+/// paths involved, and a tail of stdout so the failure is actionable.
+fn describe_failure(
+    name: &str,
+    binary: &Path,
+    model: &Path,
+    wav_path: &Path,
+    output: &std::process::Output,
+) -> String {
+    let status = output.status.code().map_or_else(
+        || "terminated by signal".to_string(),
+        |code| format!("exit code {code}"),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if stderr.trim().is_empty() {
+        tail(stdout.trim(), 800)
+    } else {
+        tail(stderr.trim(), 800)
+    };
+    let detail = if detail.is_empty() {
+        "(no output)".to_string()
+    } else {
+        detail
+    };
+
+    format!(
+        "{name} failed ({status}); binary: {}; model: {}; audio: {}; output: {detail}",
+        binary.display(),
+        model.display(),
+        wav_path.display(),
+    )
+}
+
+fn tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &text[start..])
 }
 
 fn find_file(dir: &Path, stem: &str) -> Option<PathBuf> {

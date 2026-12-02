@@ -242,7 +242,7 @@ pub(crate) fn render_supervisor_settings_page(
                             h_flex()
                                 .gap_2()
                                 .child({
-                                    let models_for_menu = cached_models.clone();
+                                    let models_for_menu = cached_models;
                                     let menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
                                         menu = menu.entry(
                                             "CLI Default (authorized)",

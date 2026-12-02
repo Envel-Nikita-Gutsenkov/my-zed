@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use std::collections::{BTreeSet, HashMap};
+use futures::AsyncReadExt as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -133,6 +134,10 @@ pub fn has_attempted_cli_models(cli_command: &str) -> bool {
 
 /// Queries the given CLI for its available models (e.g. `agy models`, `opencode models`),
 /// caches the result, and returns the discovered model IDs.
+///
+/// Blocks until the CLI answers, so every caller invokes it from a background task;
+/// that is why the std command (with a polling timeout) is used here.
+#[allow(clippy::disallowed_methods)]
 pub fn refresh_cli_models(cli_command: &str) -> Vec<String> {
     let binary = cli_binary_name(cli_command);
     CLI_MODELS_ATTEMPTED.lock().insert(binary.clone());
@@ -164,19 +169,28 @@ pub fn refresh_cli_models(cli_command: &str) -> Vec<String> {
             Ok(Some(_)) => break,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if let Err(error) = child.kill() {
+                        log::debug!("failed to kill model discovery CLI: {error}");
+                    }
+                    if let Err(error) = child.wait() {
+                        log::debug!("failed to reap model discovery CLI: {error}");
+                    }
                     return Vec::new();
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(_) => return Vec::new(),
+            Err(error) => {
+                log::debug!("failed to poll model discovery CLI: {error}");
+                return Vec::new();
+            }
         }
     }
 
     let mut stdout_buf = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_end(&mut stdout_buf);
+    if let Some(mut stdout) = child.stdout.take()
+        && let Err(error) = stdout.read_to_end(&mut stdout_buf)
+    {
+        log::debug!("failed to read model discovery output: {error}");
     }
     let stdout = String::from_utf8_lossy(&stdout_buf);
     let models = parse_models_list(&stdout);
@@ -630,6 +644,8 @@ impl AgentTool for DelegateExternalAgentTool {
     }
 }
 
+// This runs on the background executor, so a blocking child process is fine.
+#[allow(clippy::disallowed_methods, clippy::result_large_err)]
 async fn run_external_cli(
     cli_command: &str,
     work_dir: &Path,
@@ -650,7 +666,7 @@ async fn run_external_cli(
         timeout_secs,
     );
 
-    let mut command = util::command::new_std_command(cli_command);
+    let mut command = util::command::new_command(cli_command);
     command
         .args(&args)
         .current_dir(work_dir)
@@ -686,34 +702,36 @@ async fn run_external_cli(
         }
     })?;
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
 
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+    let stdout_task = background_executor.spawn(async move {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            pipe.read_to_end(&mut buffer).await?;
         }
-        String::from_utf8_lossy(&buf).into_owned()
+        Ok::<_, std::io::Error>(String::from_utf8_lossy(&buffer).into_owned())
     });
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+    let stderr_task = background_executor.spawn(async move {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            pipe.read_to_end(&mut buffer).await?;
         }
-        String::from_utf8_lossy(&buf).into_owned()
+        Ok::<_, std::io::Error>(String::from_utf8_lossy(&buffer).into_owned())
     });
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs + 5);
     let mut timed_out = false;
     let exit_status = loop {
-        match child.try_wait() {
+        match child.try_status() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
-                    break child.wait();
+                    if let Err(error) = child.kill() {
+                        log::debug!("external CLI: failed to kill timed out process: {error}");
+                    }
+                    break child.status().await;
                 }
                 background_executor.timer(Duration::from_millis(100)).await;
             }
@@ -721,8 +739,20 @@ async fn run_external_cli(
         }
     };
 
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let stdout = match stdout_task.await {
+        Ok(text) => text,
+        Err(error) => {
+            log::debug!("external CLI: failed to read stdout: {error}");
+            String::new()
+        }
+    };
+    let stderr = match stderr_task.await {
+        Ok(text) => text,
+        Err(error) => {
+            log::debug!("external CLI: failed to read stderr: {error}");
+            String::new()
+        }
+    };
 
     if timed_out {
         let after_status = capture_git_status(work_dir).await;
@@ -1072,14 +1102,14 @@ pub fn classify_cli_error(message: &str) -> ExternalAgentStatus {
 }
 
 async fn capture_git_status(work_dir: &Path) -> BTreeSet<String> {
-    let mut cmd = util::command::new_std_command("git");
+    let mut cmd = util::command::new_command("git");
     cmd.args(["status", "--porcelain"])
         .current_dir(work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let Ok(output) = cmd.output() else {
+    let Ok(output) = cmd.output().await else {
         return BTreeSet::new();
     };
     if !output.status.success() {
@@ -1092,14 +1122,20 @@ async fn capture_git_status(work_dir: &Path) -> BTreeSet<String> {
 }
 
 async fn capture_git_diff_stat(work_dir: &Path) -> Option<String> {
-    let mut cmd = util::command::new_std_command("git");
+    let mut cmd = util::command::new_command("git");
     cmd.args(["diff", "--stat"])
         .current_dir(work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    let output = cmd.output().ok()?;
+    let output = match cmd.output().await {
+        Ok(output) => output,
+        Err(error) => {
+            log::debug!("failed to run git diff --stat in {work_dir:?}: {error}");
+            return None;
+        }
+    };
     if !output.status.success() {
         return None;
     }
@@ -1310,6 +1346,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[allow(clippy::disallowed_methods)]
     async fn test_run_external_cli_tracks_changed_files_and_rate_limit(
         cx: &mut gpui::TestAppContext,
     ) {

@@ -425,6 +425,12 @@ pub struct OpenAiCompatibleSettingsContent {
     pub api_url: String,
     pub available_models: Vec<OpenAiCompatibleAvailableModel>,
     pub custom_headers: Option<HashMap<String, String>>,
+    /// When enabled, the provider additionally lists models from `GET {api_url}/models`
+    /// at startup and after authentication, so newly released models show up without
+    /// a Zed update. Discovered models reuse the first configured model's limits and
+    /// capabilities as a template. Models explicitly listed in `available_models`
+    /// always win over discovered ones with the same id.
+    pub discover_models: Option<bool>,
 }
 
 #[with_fallible_options]

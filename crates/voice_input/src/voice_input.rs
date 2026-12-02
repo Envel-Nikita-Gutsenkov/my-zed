@@ -7,6 +7,7 @@
 //! drive the microphone button and insert the resulting text.
 
 mod catalog;
+mod correction;
 mod downloads;
 mod local;
 mod recorder;
@@ -18,10 +19,11 @@ mod wav;
 use std::sync::Arc;
 
 use ::settings::Settings as _;
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use gpui::{App, BackgroundExecutor, Task};
 use http_client::HttpClient;
 
+pub use correction::{apply as apply_correction, prompt as correction_prompt};
 pub use catalog::{
     CLOUD_PRESETS, CloudPreset, DEFAULT_CLOUD_PRESET, DEFAULT_LOCAL_MODEL, Download, LOCAL_MODELS,
     LocalEngine, LocalModelDef, cloud_preset, is_downloaded, is_downloaded_by_id, local_model,
@@ -41,9 +43,9 @@ pub use settings::VoiceInputSettings;
 pub use settings_content::{
     DEFAULT_CHUNK_SECS, DEFAULT_CLOUD_RETRIES, DEFAULT_CLOUD_TIMEOUT_SECS, DEFAULT_CONTEXT_CHARS,
     DEFAULT_MAX_DURATION_SECS, DEFAULT_MIN_DURATION_MS, DEFAULT_SILENCE_THRESHOLD,
-    DEFAULT_SILENCE_TIMEOUT_SECS, VoiceInputCloudSettingsContent, VoiceInputEngine,
-    VoiceInputInsertion, VoiceInputLocalEngine, VoiceInputLocalSettingsContent, VoiceInputRouting,
-    VoiceInputSettingsContent,
+    DEFAULT_SILENCE_TIMEOUT_SECS, VoiceInputCloudSettingsContent, VoiceInputCorrection,
+    VoiceInputEngine, VoiceInputInsertion, VoiceInputLocalEngine, VoiceInputLocalSettingsContent,
+    VoiceInputRouting, VoiceInputSettingsContent,
 };
 pub use text::{append_chunk, clean_chunk, needs_leading_space, prompt_tail};
 pub use transcribe::{CloudParams, keychain_endpoint, parse_credential_api_key, transcribe_cloud};
@@ -61,34 +63,6 @@ pub use wav::{
 pub fn init(cx: &mut App) {
     VoiceInputSettings::register(cx);
     crate::downloads::init(cx);
-}
-
-/// Directory where captured audio is kept so a dictation survives a failed or
-/// interrupted transcription.
-pub fn recordings_dir() -> std::path::PathBuf {
-    paths::data_dir().join("voice-recordings")
-}
-
-/// Writes each chunk to its own WAV file under [`recordings_dir`], returning the
-/// paths that were written. Used to keep audio when a transcription fails or
-/// when `voice_input.retain_audio` is enabled.
-pub fn save_recordings(chunks: &[Vec<u8>]) -> Result<Vec<std::path::PathBuf>> {
-    let directory = recordings_dir();
-    std::fs::create_dir_all(&directory)
-        .with_context(|| format!("could not create {}", directory.display()))?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or_default();
-
-    let mut paths = Vec::with_capacity(chunks.len());
-    for (index, chunk) in chunks.iter().enumerate() {
-        let path = directory.join(format!("dictation-{stamp}-part{}.wav", index + 1));
-        std::fs::write(&path, chunk)
-            .with_context(|| format!("could not write {}", path.display()))?;
-        paths.push(path);
-    }
-    Ok(paths)
 }
 
 /// Transcribes 16 kHz mono WAV audio using the engine configured in `settings`.

@@ -151,9 +151,21 @@ impl State {
         let fs = self.fs.clone();
         let cache_path = self.cache_path.clone();
         let executor = cx.background_executor().clone();
+        let background = cx.background_executor().clone();
         self.fetch_models_task = Some(cx.spawn(async move |this, cx| {
-            let cached_catalog = load_cached_catalog(fs.as_ref(), &cache_path).await;
-            if let Ok(Some((catalog, _))) = &cached_catalog {
+            // Disk and network work runs on the background executor; only the
+            // resulting state update happens on the foreground, otherwise a slow
+            // or stalled catalog read freezes the UI at startup.
+            let loaded = {
+                let fs = fs.clone();
+                let cache_path = cache_path.clone();
+                background
+                    .spawn(async move {
+                        load_cached_catalog(fs.as_ref(), &cache_path).await
+                    })
+                    .await
+            };
+            if let Ok(Some((catalog, _))) = &loaded {
                 let results = catalog_results(Ok(catalog));
                 this.update(cx, |this, cx| {
                     apply_discovery_results(
@@ -166,7 +178,7 @@ impl State {
                 .ok();
             }
 
-            if cached_catalog
+            if loaded
                 .as_ref()
                 .ok()
                 .and_then(|catalog| catalog.as_ref())
@@ -177,12 +189,25 @@ impl State {
                 return;
             }
 
-            let catalog = fetch_model_catalog(http_client, executor).await;
-            let results = catalog_results(catalog.as_ref().map(String::as_str));
-            if results.iter().all(|(_, result)| result.is_ok())
-                && let Ok(catalog) = catalog
-                && let Err(error) = store_cached_catalog(fs.as_ref(), cache_path, catalog).await
-            {
+            let fetched = {
+                let executor = executor.clone();
+                background
+                    .spawn(async move {
+                        let catalog = fetch_model_catalog(http_client, executor).await;
+                        let results = catalog_results(catalog.as_ref().map(String::as_str));
+                        let stored = if results.iter().all(|(_, result)| result.is_ok())
+                            && let Ok(catalog) = catalog
+                        {
+                            Some(store_cached_catalog(fs.as_ref(), cache_path, catalog).await)
+                        } else {
+                            None
+                        };
+                        (results, stored)
+                    })
+                    .await
+            };
+            let (results, stored) = fetched;
+            if let Some(Err(error)) = stored {
                 log::warn!("Failed to cache OpenCode model catalog: {error:#}");
             }
             this.update(cx, |this, cx| {
@@ -204,13 +229,32 @@ impl State {
         self.refresh_models_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 executor.timer(MODEL_CATALOG_REFRESH_INTERVAL).await;
-                let catalog = fetch_model_catalog(http_client.clone(), executor.clone()).await;
-                let results = catalog_results(catalog.as_ref().map(String::as_str));
-                if results.iter().all(|(_, result)| result.is_ok())
-                    && let Ok(catalog) = catalog
-                    && let Err(error) =
-                        store_cached_catalog(fs.as_ref(), cache_path.clone(), catalog).await
-                {
+                let (http_client, fs, cache_path_for_fetch) =
+                    (http_client.clone(), fs.clone(), cache_path.clone());
+                let executor_for_fetch = executor.clone();
+                let (results, stored) = executor
+                    .spawn(async move {
+                        let catalog =
+                            fetch_model_catalog(http_client, executor_for_fetch).await;
+                        let results = catalog_results(catalog.as_ref().map(String::as_str));
+                        let stored = if results.iter().all(|(_, result)| result.is_ok())
+                            && let Ok(catalog) = catalog
+                        {
+                            Some(
+                                store_cached_catalog(
+                                    fs.as_ref(),
+                                    cache_path_for_fetch,
+                                    catalog,
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        };
+                        (results, stored)
+                    })
+                    .await;
+                if let Some(Err(error)) = stored {
                     log::warn!("Failed to cache OpenCode model catalog: {error:#}");
                 }
                 if this

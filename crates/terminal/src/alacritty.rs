@@ -100,7 +100,9 @@ impl PtySender {
             .0
             .send(Msg::Resize(window_size_from_terminal_bounds(bounds)))
         {
-            log::error!("failed to resize alacritty pty: {error}");
+            // Resizing after the pty loop has shut down is expected when a
+            // terminal is closed, so this is not an error condition.
+            log::debug!("failed to resize alacritty pty: {error}");
         }
     }
 

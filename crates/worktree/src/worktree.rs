@@ -5630,6 +5630,11 @@ impl BackgroundScanner {
         for (child_index, child_abs_path) in child_paths.into_iter().enumerate() {
             let child_abs_path: Arc<Path> = child_abs_path.into();
             let child_name = child_abs_path.file_name().unwrap();
+            // Device names like `nul` cannot be opened for reading on Windows and
+            // surface as errors when the watcher tries to hash them.
+            if is_windows_device_name(&child_name.to_string_lossy()) {
+                continue;
+            }
             let Some(child_path) = child_name
                 .to_str()
                 .and_then(|name| Some(job.path.join(RelPath::from_unix_str(name).ok()?)))
@@ -5989,7 +5994,14 @@ impl BackgroundScanner {
                     );
                 }
                 Err(err) => {
-                    log::error!("error reading file {abs_path:?} on event: {err:#}");
+                    // A file can vanish between the filesystem event and this read, and on Windows
+                    // reserved device names (like `nul`) show up in events but can never be
+                    // opened. Neither case is actionable, so avoid logging them as errors.
+                    if is_transient_read_error(&abs_path, &err) {
+                        log::debug!("ignoring filesystem event for {abs_path:?}: {err:#}");
+                    } else {
+                        log::error!("error reading file {abs_path:?} on event: {err:#}");
+                    }
                     state.unwatch_path(
                         self.watcher.as_ref(),
                         path,
@@ -6776,6 +6788,57 @@ fn swap_to_front(child_paths: &mut Vec<PathBuf>, file: &str) {
         let temp = child_paths.remove(position);
         child_paths.insert(0, temp);
     }
+}
+
+/// Windows reserves these names for devices in every directory, so they can
+/// surface in file-system events even though they can never be read.
+fn is_windows_device_name(name: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(stem.as_str(), "nul" | "con" | "prn" | "aux")
+        || matches!(
+            stem.as_str(),
+            "com1"
+                | "com2"
+                | "com3"
+                | "com4"
+                | "com5"
+                | "com6"
+                | "com7"
+                | "com8"
+                | "com9"
+                | "lpt1"
+                | "lpt2"
+                | "lpt3"
+                | "lpt4"
+                | "lpt5"
+                | "lpt6"
+                | "lpt7"
+                | "lpt8"
+                | "lpt9"
+        )
+}
+
+fn error_is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+fn is_transient_read_error(abs_path: &Path, error: &anyhow::Error) -> bool {
+    let device_name = abs_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .is_some_and(|name| is_windows_device_name(&name));
+    device_name || error_is_not_found(error)
 }
 
 fn char_bag_for_path(root_char_bag: CharBag, path: &RelPath) -> CharBag {

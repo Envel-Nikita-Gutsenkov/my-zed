@@ -182,11 +182,10 @@ pub fn into_open_ai(
                             LanguageModelToolResultContent::Text(text) => MessagePart::Text {
                                 text: text.to_string(),
                             },
-                            LanguageModelToolResultContent::Image(image) => MessagePart::Image {
-                                image_url: ImageUrl {
-                                    url: image.to_base64_url(),
-                                    detail: None,
-                                },
+                            // Chat-completions tool messages only accept string content,
+                            // so an image part makes the whole request invalid.
+                            LanguageModelToolResultContent::Image(_) => MessagePart::Text {
+                                text: "[image omitted: tool results only support text]".to_string(),
                             },
                         })
                         .collect();
