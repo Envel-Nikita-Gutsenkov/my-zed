@@ -9571,6 +9571,69 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_history_is_append_only_between_cache_quantum_ticks(cx: &mut TestAppContext) {
+        // Providers that reuse only a byte-identical prefix (DeepSeek and
+        // `openai_compatible` endpoints) miss the cache for everything after the
+        // first rewritten message. Every savings pass must therefore snap to the
+        // same coarse grid, so consecutive requests stay strict appends until the
+        // grid advances by a whole quantum.
+        let (thread, _stream, _fake) = setup_thread_for_test(cx).await;
+        thread.update(cx, |_thread, _cx| {
+            let mut settings = savings_settings();
+            settings.keep_recent_turns = 2;
+            settings.ephemeral_tool_turns = 1;
+            settings.ephemeral_tools = vec!["terminal".into(), "grep".into()];
+            settings.old_tool_output_token_limit = 4;
+
+            let total_results = CACHE_STABLE_QUANTUM_TURNS * 4;
+            let mut history = vec![system_message()];
+            for index in 0..total_results {
+                history.push(tool_use_message(
+                    &format!("call{index}"),
+                    "terminal",
+                    serde_json::json!({ "command": "ls" }),
+                ));
+                history.push(tool_result_message(
+                    &format!("call{index}"),
+                    "terminal",
+                    &format!("result {index} {}", "x".repeat(60)),
+                ));
+            }
+
+            let mut previous: Option<(usize, Vec<String>)> = None;
+            for length in 1..=history.len() {
+                let mut messages = history[..length].to_vec();
+                apply_token_savings(&mut messages, &settings);
+
+                let results = messages
+                    .iter()
+                    .filter(|message| {
+                        message
+                            .content
+                            .iter()
+                            .any(|content| matches!(content, MessageContent::ToolResult(_)))
+                    })
+                    .count();
+                let bucket = results / CACHE_STABLE_QUANTUM_TURNS;
+                let snapshot: Vec<String> =
+                    messages.iter().map(|message| format!("{message:?}")).collect();
+
+                if let Some((previous_bucket, previous_snapshot)) = previous.as_ref()
+                    && *previous_bucket == bucket
+                    && previous_snapshot.len() <= snapshot.len()
+                {
+                    assert_eq!(
+                        &snapshot[..previous_snapshot.len()],
+                        previous_snapshot.as_slice(),
+                        "history was rewritten mid-quantum at length {length}, which breaks prefix caching"
+                    );
+                }
+                previous = Some((bucket, snapshot));
+            }
+        });
+    }
+
+    #[gpui::test]
     async fn test_marginal_saved_tokens_is_not_double_counted(cx: &mut TestAppContext) {
         let (thread, _stream, _fake) = setup_thread_for_test(cx).await;
         thread.update(cx, |thread, _cx| {
