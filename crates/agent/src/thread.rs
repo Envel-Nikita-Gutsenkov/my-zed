@@ -1997,6 +1997,9 @@ pub struct Thread {
     /// `.agent/TODO.md`. Toggled per-thread by the checklist button and never
     /// persisted, so new threads start with the log off.
     todo_log_enabled: bool,
+    /// Whether the agent is asked to answer tersely to save output tokens.
+    /// Toggled per-thread and never persisted, so new threads start verbose.
+    terse_mode: bool,
     /// Whether Supervisor mode is enabled for this chat, allowing the agent to
     /// delegate subtasks to an external CLI agent and/or connected MCP servers.
     supervisor_enabled: bool,
@@ -2158,6 +2161,7 @@ impl Thread {
             sandbox_grants: Rc::new(RefCell::new(ThreadSandboxGrants::default())),
             browser_enabled: false,
             todo_log_enabled: false,
+            terse_mode: false,
             supervisor_enabled,
             supervisor_backend,
             supervisor_runtime_state: Arc::new(parking_lot::Mutex::new(
@@ -2181,6 +2185,7 @@ impl Thread {
             parent.profile_downgraded_for_restricted_workspace;
         self.browser_enabled = parent.browser_enabled;
         self.todo_log_enabled = parent.todo_log_enabled;
+        self.terse_mode = parent.terse_mode;
         self.supervisor_enabled = parent.supervisor_enabled;
         self.supervisor_backend = parent.supervisor_backend;
         self.supervisor_runtime_state = parent.supervisor_runtime_state.clone();
@@ -2238,6 +2243,20 @@ impl Thread {
         if enabled {
             self.ignore_todo_log_in_git(cx);
         }
+        cx.notify();
+    }
+
+    /// Whether this chat asks the model for terse answers.
+    pub fn terse_mode(&self) -> bool {
+        self.terse_mode
+    }
+
+    /// Turns terse answers on or off for this chat.
+    pub fn set_terse_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.terse_mode == enabled {
+            return;
+        }
+        self.terse_mode = enabled;
         cx.notify();
     }
 
@@ -2709,6 +2728,9 @@ impl Thread {
             // Not persisted; the TODO log always starts off when a thread is
             // reloaded or reopened.
             todo_log_enabled: false,
+            // Not persisted; terse answers always start off when a thread is
+            // reloaded or reopened.
+            terse_mode: false,
             supervisor_enabled: AgentSettings::get_global(cx).supervisor.enabled,
             supervisor_backend: AgentSettings::get_global(cx).supervisor.backend,
             supervisor_runtime_state: Arc::new(parking_lot::Mutex::new(
@@ -5743,6 +5765,7 @@ impl Thread {
             is_linux: cfg!(target_os = "linux"),
             is_windows: cfg!(target_os = "windows"),
             todo_log: self.todo_log_enabled,
+            terse_mode: self.terse_mode,
             supervisor_mode: self.supervisor_enabled,
             supervisor_backend_label,
             supervisor_model,

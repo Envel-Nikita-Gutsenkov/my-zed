@@ -5830,6 +5830,7 @@ impl ThreadView {
                                     .child(self.render_follow_toggle(cx))
                                     .child(self.render_browser_toggle(cx))
                                     .child(self.render_todo_log_toggle(cx))
+                                    .child(self.render_terse_mode_toggle(cx))
                                     .child(self.render_voice_input_controls(cx))
                                     .when(!self.is_subagent(), |this| {
                                         this.child(self.render_auto_continue_toggle(cx))
@@ -7436,6 +7437,38 @@ impl ThreadView {
             thread.update(cx, |thread, cx| {
                 let enabled = !thread.todo_log_enabled();
                 thread.set_todo_log_enabled(enabled, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn render_terse_mode_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let native_thread = self.as_native_thread(cx);
+        let enabled = native_thread
+            .as_ref()
+            .is_some_and(|thread| thread.read(cx).terse_mode());
+
+        let tooltip = if enabled {
+            "Terse mode is on: replies are compressed to cut output tokens. Technical detail is kept."
+        } else {
+            "Enable terse mode: shorter, denser answers to reduce output tokens without losing technical content."
+        };
+
+        IconButton::new("terse-mode-toggle", IconName::Dash)
+            .icon_size(IconSize::Small)
+            .icon_color(if enabled { Color::Accent } else { Color::Muted })
+            .toggle_state(enabled)
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.toggle_terse_mode(cx);
+            }))
+    }
+
+    fn toggle_terse_mode(&mut self, cx: &mut Context<Self>) {
+        if let Some(thread) = self.as_native_thread(cx) {
+            thread.update(cx, |thread, cx| {
+                let enabled = !thread.terse_mode();
+                thread.set_terse_mode(enabled, cx);
             });
             cx.notify();
         }

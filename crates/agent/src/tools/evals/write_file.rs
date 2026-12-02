@@ -204,6 +204,7 @@ impl WriteToolTest {
                 is_linux: cfg!(target_os = "linux"),
                 is_windows: cfg!(target_os = "windows"),
                 todo_log: false,
+                terse_mode: false,
                 supervisor_mode: false,
                 supervisor_backend_label: None,
                 supervisor_model: None,
