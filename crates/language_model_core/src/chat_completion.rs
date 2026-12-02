@@ -213,6 +213,14 @@ pub struct Usage {
     /// Prompt-cache usage when reported by the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// DeepSeek-compatible providers report prompt-cache hits at the top level
+    /// instead of `prompt_tokens_details`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_hit_tokens: Option<u64>,
+    /// Prompt tokens that missed the cache, as reported by DeepSeek-compatible
+    /// providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_miss_tokens: Option<u64>,
 }
 
 /// Reports prompt-cache token usage from compatible providers.
@@ -239,6 +247,7 @@ impl Usage {
             .unwrap_or(0);
         let cache_read_input_tokens = details
             .and_then(|details| details.cached_tokens)
+            .or(self.prompt_cache_hit_tokens)
             .unwrap_or(0);
         Some(TokenUsage {
             input_tokens: prompt_tokens
@@ -895,12 +904,45 @@ mod tests {
                 cached_tokens: Some(5),
                 cache_write_tokens: Some(3),
             }),
+            ..Default::default()
         };
         let token_usage = usage.token_usage().unwrap();
         assert_eq!(token_usage.input_tokens, 4);
         assert_eq!(token_usage.output_tokens, 7);
         assert_eq!(token_usage.cache_creation_input_tokens, 3);
         assert_eq!(token_usage.cache_read_input_tokens, 5);
+    }
+
+    #[test]
+    fn token_usage_reads_deepseek_cache_hit_tokens() {
+        let usage = Usage {
+            prompt_tokens: Some(40),
+            completion_tokens: Some(5),
+            prompt_cache_hit_tokens: Some(30),
+            prompt_cache_miss_tokens: Some(10),
+            ..Default::default()
+        };
+        let token_usage = usage.token_usage().unwrap();
+        assert_eq!(token_usage.cache_read_input_tokens, 30);
+        assert_eq!(token_usage.input_tokens, 10);
+        assert_eq!(token_usage.output_tokens, 5);
+    }
+
+    #[test]
+    fn token_usage_prefers_standard_details_over_deepseek_fields() {
+        let usage = Usage {
+            prompt_tokens: Some(40),
+            completion_tokens: Some(5),
+            prompt_tokens_details: Some(PromptTokensDetails {
+                cached_tokens: Some(12),
+                cache_write_tokens: None,
+            }),
+            prompt_cache_hit_tokens: Some(30),
+            ..Default::default()
+        };
+        let token_usage = usage.token_usage().unwrap();
+        assert_eq!(token_usage.cache_read_input_tokens, 12);
+        assert_eq!(token_usage.input_tokens, 28);
     }
 
     #[test]
@@ -1040,6 +1082,7 @@ mod tests {
                 completion_tokens: Some(7),
                 total_tokens: Some(18),
                 prompt_tokens_details: None,
+                ..Default::default()
             }),
         });
 
@@ -1083,6 +1126,7 @@ mod tests {
                 completion_tokens: Some(5),
                 total_tokens: Some(18),
                 prompt_tokens_details: None,
+                ..Default::default()
             }),
         });
 
