@@ -23,6 +23,10 @@ upstream Zed. It is not a chronological log: the fork ships as a single version.
 - Added tiny **loop-guard counters** to the local usage database (one row per
   day, not per event), so the effect of the guard can be reviewed later without
   growing the database or writing logs.
+- Fixed **cache-read accounting** for DeepSeek-compatible providers. Their
+  responses report cache hits in `prompt_cache_hit_tokens` rather than in
+  `prompt_tokens_details.cached_tokens`, so the Token Usage page showed 0%
+  cache read for those providers even when most of the prompt was cached.
 
 ## 1.31.0-my.27
 
