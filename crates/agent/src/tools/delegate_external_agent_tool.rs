@@ -1350,6 +1350,9 @@ mod tests {
     async fn test_run_external_cli_tracks_changed_files_and_rate_limit(
         cx: &mut gpui::TestAppContext,
     ) {
+        // `run_external_cli` waits on a real child process and git, which requires
+        // the executor to park. The default test executor forbids parking.
+        cx.executor().allow_parking();
         let temp_dir = tempfile::tempdir().unwrap();
         let work_dir = temp_dir.path();
 
