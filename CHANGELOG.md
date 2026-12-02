@@ -4,6 +4,21 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.38
+
+### Agent
+
+- Fixed a remaining prompt-cache leak at the start of every conversation. The
+  quantized eviction boundary from `my.37` clamped to zero while a thread had
+  fewer tool turns than the grid step, so the *newest* tool result was still
+  rewritten on every request. That rewrote the tail of the prefix each turn and
+  produced cache misses for the first several turns of a session. The eviction
+  helpers now return "keep everything" below one full grid step, so short
+  histories are byte-stable and only start being trimmed once they reach the
+  grid.
+- Added a short-history regression test next to the existing prefix-stability
+  test, so a boundary that slides again in the first turns is caught.
+
 ## 1.31.0-my.37
 
 ### Agent
