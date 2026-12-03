@@ -370,8 +370,9 @@ pub struct TokenSavingsSettingsContent {
     #[serde(default)]
     pub tool_output_token_limits: HashMap<String, u64>,
     /// Compress a tool result once, as it is produced, before it is appended to
-    /// the history: drops passing test lines and git-diff bookkeeping, groups
-    /// `grep` matches by file and caps very long `find_path` listings.
+    /// the history: drops passing test lines and git-diff bookkeeping, collapses
+    /// repeated lines and repeated multi-line error blocks, groups `grep` matches
+    /// by file and caps very long `find_path` listings.
     ///
     /// Because the result is rewritten only at creation time, the history stays
     /// append-only and the request prefix stays byte-stable for prompt caching.
@@ -379,7 +380,7 @@ pub struct TokenSavingsSettingsContent {
     ///
     /// Only results of at least 2000 bytes are touched.
     ///
-    /// Default: false
+    /// Default: true
     pub compress_tool_output: Option<bool>,
 }
 

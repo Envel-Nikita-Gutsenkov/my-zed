@@ -228,7 +228,7 @@ impl Default for TokenSavingsSettings {
             keep_latest_read_per_path: true,
             history_rewrite_quantum_turns: 32,
             tool_output_token_limits: Default::default(),
-            compress_tool_output: false,
+            compress_tool_output: true,
         }
     }
 }

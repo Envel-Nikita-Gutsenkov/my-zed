@@ -207,26 +207,18 @@ fn compress_tool_output(tool_name: &str, raw: &str) -> Option<String> {
     }
 }
 
-/// Drops cargo-test `... ok` lines, collapses runs of identical lines and
-/// removes git-diff bookkeeping that carries no information for the model.
+/// Longest repeating unit, in lines, that is collapsed as a block. Single-line
+/// runs are handled by the same scan with a unit of one.
+const MAX_REPEAT_UNIT_LINES: usize = 24;
+/// A unit must repeat at least this many times before it is collapsed; two
+/// identical lines are ordinary output far more often than they are noise.
+const MIN_REPEAT_COPIES: usize = 3;
+
+/// Drops cargo-test `... ok` lines, collapses repeated lines and repeated
+/// multi-line blocks (a shell that repeats the same error on every failure),
+/// and removes git-diff bookkeeping that carries no information for the model.
 fn compress_terminal_output(raw: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    // Pending run of identical lines, flushed with a `[xN]` suffix.
-    let mut run_line: Option<String> = None;
-    let mut run_len = 0usize;
-
-    let flush_run =
-        |lines: &mut Vec<String>, run_line: &mut Option<String>, run_len: &mut usize| {
-            if let Some(line) = run_line.take() {
-                if *run_len > 1 {
-                    lines.push(format!("{line} [x{run_len}]"));
-                } else {
-                    lines.push(line);
-                }
-            }
-            *run_len = 0;
-        };
-
+    let mut kept: Vec<&str> = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim_end();
         let is_passing_test = trimmed.ends_with(" ... ok");
@@ -237,23 +229,71 @@ fn compress_terminal_output(raw: &str) -> String {
         if is_passing_test || is_diff_noise {
             continue;
         }
-
-        match &run_line {
-            Some(existing) if existing == line => run_len += 1,
-            _ => {
-                flush_run(&mut lines, &mut run_line, &mut run_len);
-                run_line = Some(line.to_string());
-                run_len = 1;
-            }
-        }
+        kept.push(line);
     }
-    flush_run(&mut lines, &mut run_line, &mut run_len);
+
+    let lines = collapse_repeated_blocks(&kept);
 
     let mut result = lines.join("\n");
     if raw.ends_with('\n') {
         result.push('\n');
     }
     result
+}
+
+/// Replaces runs of a repeated unit (one line or a whole block) with a single
+/// copy and, for blocks, a `[repeated xN]` marker.
+///
+/// The scan is greedy and deterministic, so compressing an already compressed
+/// output is a no-op: the marker breaks the repetition.
+fn collapse_repeated_blocks(lines: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let remaining = lines.len() - index;
+        let mut best: Option<(usize, usize)> = None;
+        if !lines[index].trim().is_empty() {
+            let max_unit = MAX_REPEAT_UNIT_LINES.min(remaining / MIN_REPEAT_COPIES);
+            for unit in 1..=max_unit {
+                if lines[index] != lines[index + unit] {
+                    continue;
+                }
+                let unit_lines = &lines[index..index + unit];
+                let mut copies = 1;
+                while index + (copies + 1) * unit <= lines.len()
+                    && lines[index + copies * unit..index + (copies + 1) * unit] == *unit_lines
+                {
+                    copies += 1;
+                }
+                if copies >= MIN_REPEAT_COPIES
+                    && best.is_none_or(|(_, best_copies)| copies > best_copies)
+                {
+                    best = Some((unit, copies));
+                }
+            }
+        }
+
+        match best {
+            Some((1, copies)) => {
+                out.push(format!("{} [x{copies}]", lines[index]));
+                index += copies;
+            }
+            Some((unit, copies)) => {
+                out.extend(
+                    lines[index..index + unit]
+                        .iter()
+                        .map(|line| line.to_string()),
+                );
+                out.push(format!("[repeated x{copies}]"));
+                index += unit * copies;
+            }
+            None => {
+                out.push(lines[index].to_string());
+                index += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Groups `path:line: text` matches under a single path heading, which avoids
@@ -13004,6 +13044,31 @@ mod tool_output_compression_tests {
             "{compressed}"
         );
         assert_eq!(compressed.matches("warning: same warning").count(), 1);
+    }
+
+    /// Shells repeat the same multi-line error on every failed attempt; the
+    /// block is kept once with a marker instead of once per copy.
+    #[test]
+    fn repeated_error_blocks_are_collapsed_once() {
+        let block = "exec.FullName : The term 'exec.FullName' is not recognized as the name of a cmdlet,\nfunction, script file, or operable program.\n    + CategoryInfo          : ObjectNotFound: (exec.FullName:String) [], CommandNotFoundException\n\n";
+        let raw = pad_with_ok_lines(&block.repeat(30), 100);
+        let compressed = compress_tool_output("terminal", &raw).expect("should compress");
+        assert!(compressed.contains("[repeated x30]"), "{compressed}");
+        assert_eq!(
+            compressed.matches("The term 'exec.FullName'").count(),
+            1,
+            "{compressed}"
+        );
+        assert_eq!(compress_tool_output("terminal", &compressed), None);
+    }
+
+    /// Middle ground: a block repeated twice is ordinary output and is kept.
+    #[test]
+    fn two_identical_blocks_are_not_treated_as_noise() {
+        let block = "alpha\nbeta\ngamma\n";
+        let raw = pad_with_ok_lines(&block.repeat(2), 100);
+        let compressed = compress_tool_output("terminal", &raw).expect("should compress");
+        assert_eq!(compressed.matches("alpha").count(), 2, "{compressed}");
     }
 
     #[test]

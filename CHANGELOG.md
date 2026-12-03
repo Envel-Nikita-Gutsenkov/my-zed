@@ -4,6 +4,18 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.41
+
+### Agent
+
+- Tool-output compression is on by default (`agent.token_savings.compress_tool_output`).
+  It only ever removes noise the model does not need, and console output from a
+  shell that repeats the same failure dozens of times no longer pays for every
+  copy.
+- Terminal compression now collapses repeated multi-line blocks, not just runs
+  of identical lines. A command that prints the same five-line error on every
+  retry is stored once, followed by `[repeated xN]`.
+
 ## 1.31.0-my.40
 
 ### Agent
