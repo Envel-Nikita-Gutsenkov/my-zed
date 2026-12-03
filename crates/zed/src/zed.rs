@@ -1621,8 +1621,12 @@ fn open_about_window(cx: &mut App) {
         fn new(cx: &mut Context<Self>) -> Self {
             let release_channel = ReleaseChannel::global(cx);
             let release_channel_name = release_channel.display_name();
-            let full_version: SharedString = AppVersion::global(cx).to_string().into();
-            let version = env!("CARGO_PKG_VERSION");
+            let app_version = AppVersion::global(cx);
+            // `MY_ZED_VERSION` is baked in by this crate's build script from the
+            // release tag; without it the About window would show the plain
+            // upstream version and give no hint of which fork build this is.
+            let fork_version = option_env!("MY_ZED_VERSION");
+            let version = fork_version.unwrap_or(env!("CARGO_PKG_VERSION"));
 
             let debug = if cfg!(debug_assertions) {
                 "(debug)"
@@ -1630,6 +1634,18 @@ fn open_about_window(cx: &mut App) {
                 ""
             };
             let message: SharedString = format!("{release_channel_name} {version} {debug}").into();
+            let full_version: SharedString = match fork_version {
+                Some(fork_version) if !app_version.to_string().starts_with(fork_version) => {
+                    let build = app_version.build.as_str();
+                    let full = if build.is_empty() {
+                        fork_version.to_string()
+                    } else {
+                        format!("{fork_version}+{build}")
+                    };
+                    full.into()
+                }
+                _ => app_version.to_string().into(),
+            };
             let commit = AppCommitSha::try_global(cx)
                 .map(|sha| sha.full())
                 .filter(|commit| !commit.is_empty())

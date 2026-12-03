@@ -64,6 +64,17 @@ fn main() {
         }
     };
 
+    // The release workflow passes ZED_APP_VERSION so that the app can report the
+    // exact release it was cut from. Local builds get no such variable, which
+    // used to leave the About window showing a bare `1.31.0` with no way to tell
+    // which fork tag the binary came from. Derive it from the checkout instead.
+    println!("cargo:rerun-if-env-changed=ZED_APP_VERSION");
+    println!("cargo:rerun-if-changed=../../.git/refs/tags");
+    println!("cargo:rerun-if-changed=../../.git/packed-refs");
+    if let Some(fork_version) = fork_version() {
+        println!("cargo:rustc-env=MY_ZED_VERSION={fork_version}");
+    }
+
     if let Some(git_sha) = git_sha {
         println!("cargo:rustc-env=ZED_COMMIT_SHA={git_sha}");
 
@@ -214,6 +225,29 @@ fn main() {
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     prepare_app_icon_x11();
+}
+
+/// Returns the version string of this build, e.g. `1.31.0-my.43`.
+///
+/// Falls back to `git describe` so that local builds know their fork tag; a
+/// checkout with no tags (or no git at all) yields `None` and the About window
+/// keeps using the plain `Cargo.toml` version.
+fn fork_version() -> Option<String> {
+    if let Ok(version) = std::env::var("ZED_APP_VERSION") {
+        return Some(version);
+    }
+
+    let output = Command::new("git")
+        .args(["describe", "--tags", "--match", "v*", "--abbrev=7"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let described = String::from_utf8_lossy(&output.stdout);
+    // Commits after a tag come back as `v1.31.0-my.43-3-gabc1234`.
+    described.trim().strip_prefix('v').map(str::to_string)
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

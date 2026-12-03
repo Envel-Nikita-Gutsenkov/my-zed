@@ -91,8 +91,14 @@ channel=$(<crates/zed/RELEASE_CHANNEL)
 target_dir="${CARGO_TARGET_DIR:-target}"
 
 version="$(script/get-crate-version zed)"
+# When the checkout sits exactly on a fork tag, report that tag instead of the
+# plain upstream version so the About window and `zed --version` name the build.
+if tag="$(git describe --tags --exact-match --match 'v*' 2>/dev/null)"; then
+    version="${tag#v}"
+fi
 # Set RELEASE_VERSION so it's compiled into GPUI and it knows about the version.
 export RELEASE_VERSION="${version}"
+export ZED_APP_VERSION="${version}"
 
 commit=$(git rev-parse HEAD | cut -c 1-7)
 

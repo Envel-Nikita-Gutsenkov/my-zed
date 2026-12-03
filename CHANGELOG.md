@@ -4,6 +4,15 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.43
+
+### Build
+
+- The version shown by `About my zed`, `zed --version` and `zed --system-specs`
+  now includes the fork tag (`1.31.0-my.43`) for local builds too. Previously only
+  the release workflow knew the tag, so a binary built from source reported a
+  bare `1.31.0` and there was no way to tell which fork revision it was.
+
 ## 1.31.0-my.42
 
 ### Agent
