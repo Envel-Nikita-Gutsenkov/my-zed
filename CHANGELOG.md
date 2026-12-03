@@ -17,6 +17,13 @@ upstream Zed. It is not a chronological log: the fork ships as a single version.
   to the model default and thinking stayed on, and the parameter was omitted
   entirely when the bulb was toggled off.
 
+### Build
+
+- A build made from a commit that is not exactly on a tag now still names the
+  fork revision (nearest tag plus `-<commits>-g<sha>`), instead of falling back
+  to the bare upstream `1.31.0`. This is what `script/bundle-linux` now bakes in
+  and what the About window and `zed --version` display.
+
 ## 1.31.0-my.45
 
 ### Agent
