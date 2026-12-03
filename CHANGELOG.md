@@ -4,6 +4,15 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.47
+
+### Agent
+
+- The bundled `Command Code` preset now declares `reasoning_effort_off: "off"`, so
+  turning thinking off works there without editing settings. Verified against the
+  live API: it accepts exactly `off|low|medium|high|xhigh|max`, rejects `none` and
+  `minimal` with HTTP 400, and treats a missing field as "reasoning on".
+
 ## 1.31.0-my.46
 
 ### Agent

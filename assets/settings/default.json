@@ -2904,6 +2904,9 @@
             "max_tokens": 1000000,
             "max_output_tokens": 32000,
             "reasoning_effort": "low",
+            // Command Code keeps reasoning on when the field is absent and
+            // rejects `none`, so turning thinking off is spelled `off`.
+            "reasoning_effort_off": "off",
             "capabilities": {
               "tools": true,
               "images": true,
@@ -2920,6 +2923,7 @@
             "max_tokens": 1048576,
             "max_output_tokens": 131072,
             "reasoning_effort": "low",
+            "reasoning_effort_off": "off",
             "capabilities": {
               "tools": true,
               "images": true,
