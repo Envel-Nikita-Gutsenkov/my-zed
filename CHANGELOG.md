@@ -4,6 +4,17 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.42
+
+### Agent
+
+- The reasoning-effort menu of an OpenAI-compatible endpoint no longer offers
+  `Minimal`, which most gateways reject (`Command Code` accepts
+  `off|low|medium|high|xhigh|max`), and offers `Off` instead. A request that
+  carries an effort the endpoint does not accept (for example `minimal`
+  persisted in an older thread) now falls back to the model default instead of
+  failing the whole turn with `Invalid reasoning_effort`.
+
 ## 1.31.0-my.41
 
 ### Agent

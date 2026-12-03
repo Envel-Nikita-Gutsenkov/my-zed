@@ -611,12 +611,28 @@ fn supported_thinking_effort_levels(model: &AvailableModel) -> Vec<LanguageModel
 
 fn selected_thinking_reasoning_effort(
     request: &LanguageModelRequest,
+    model: &AvailableModel,
 ) -> Option<open_ai::ReasoningEffort> {
-    request
+    let effort = request
         .thinking_effort
         .as_deref()
         .and_then(|effort| effort.parse::<open_ai::ReasoningEffort>().ok())
-        .filter(|effort| *effort != open_ai::ReasoningEffort::None)
+        .filter(|effort| *effort != open_ai::ReasoningEffort::None)?;
+    // A thread can carry an effort that this endpoint does not accept (for
+    // example `minimal`, persisted before the model was switched). Sending it
+    // fails the whole request, so fall back to the configured default instead.
+    if supported_thinking_effort_levels(model)
+        .iter()
+        .any(|level| level.value == effort.value())
+    {
+        Some(effort)
+    } else {
+        log::debug!(
+            "Ignoring unsupported reasoning effort {effort:?} for OpenAI-compatible model {}",
+            model.name
+        );
+        None
+    }
 }
 
 fn chat_completion_max_tokens_parameter(
@@ -642,7 +658,7 @@ fn chat_completion_reasoning_effort(
     }
 
     if request.thinking_allowed {
-        selected_thinking_reasoning_effort(request)
+        selected_thinking_reasoning_effort(request, model)
             .or_else(|| default_thinking_reasoning_effort(model))
     } else {
         None
@@ -714,7 +730,7 @@ mod tests {
             .map(|level| level.value.as_ref())
             .collect::<Vec<_>>();
 
-        assert_eq!(values, ["minimal", "low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(values, ["none", "low", "medium", "high", "xhigh", "max"]);
         assert_eq!(
             effort_levels
                 .iter()
@@ -732,6 +748,35 @@ mod tests {
                 open_ai::ReasoningEffort::None
             )))
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn unsupported_requested_effort_falls_back_instead_of_being_sent() {
+        // A thread persisted `minimal` before the model was switched to a
+        // gateway that rejects it; sending it would fail the whole request.
+        let model = available_model(Some(open_ai::ReasoningEffort::Medium));
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("minimal".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(selected_thinking_reasoning_effort(&request, &model), None);
+    }
+
+    #[test]
+    fn supported_requested_effort_is_sent_verbatim() {
+        let model = available_model(Some(open_ai::ReasoningEffort::Medium));
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("xhigh".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            selected_thinking_reasoning_effort(&request, &model),
+            Some(open_ai::ReasoningEffort::XHigh)
         );
     }
 

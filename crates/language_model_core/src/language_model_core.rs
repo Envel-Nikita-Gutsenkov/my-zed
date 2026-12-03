@@ -853,8 +853,14 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    /// Effort levels offered for generic OpenAI-compatible endpoints.
+    ///
+    /// `Minimal` is deliberately absent: it is an OpenAI-only level that most
+    /// compatible gateways reject outright (Command Code expects
+    /// `off|low|medium|high|xhigh|max`). The direct OpenAI provider has its own
+    /// per-model list that includes it.
     pub const OPENAI_COMPATIBLE_SELECTABLE: [Self; 6] = [
-        Self::Minimal,
+        Self::None,
         Self::Low,
         Self::Medium,
         Self::High,
@@ -864,7 +870,7 @@ impl ReasoningEffort {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "None",
+            Self::None => "Off",
             Self::Minimal => "Minimal",
             Self::Low => "Low",
             Self::Medium => "Medium",
