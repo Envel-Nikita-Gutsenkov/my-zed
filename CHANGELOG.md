@@ -4,6 +4,32 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.40
+
+### Agent
+
+- Token Usage no longer inflates with the number of open project folders. A
+  thread stores every folder its workspace had open, and the project breakdown
+  attributed the full usage to each of them, so the same requests appeared
+  under two or three projects and the page total looked like double billing.
+  A thread is now attributed to its primary folder only.
+
+### Voice input
+
+- Microphone selection no longer prefers ALSA's `default` PCM on PipeWire.
+  PipeWire wires that PCM to the default *sink* while still advertising it as an
+  input, so recording from it captured the monitor of the system output (pure
+  silence), and a persisted `alsa:default` selection pinned dictation to it.
+  Candidates are ranked by name, output-like and null devices come last, and an
+  explicitly selected output device no longer beats the ranked order.
+- A take that contains only digital silence now reports which device produced
+  it instead of handing silence to the transcription engine, which used to fail
+  with a misleading model or audio error.
+- Unpacked speech engines ship both `whisper-cli` and the legacy `main` wrapper,
+  which only prints a deprecation notice. The executable search returned
+  whichever file `read_dir` listed first, so transcription could run the wrapper
+  and fail. Names are now matched in priority order.
+
 ## 1.31.0-my.39
 
 ### Agent
