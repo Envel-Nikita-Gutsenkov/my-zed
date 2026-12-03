@@ -17,6 +17,10 @@ pub struct DiscoveredModel {
     pub model: Model,
     pub supports_images: bool,
     pub supports_thinking: bool,
+    /// Whether the endpoint advertises a way to turn reasoning off: either an
+    /// explicitly listed `none` effort or a `toggle` reasoning option (which the
+    /// AI SDK maps to a disable flag rather than an effort value).
+    pub supports_disabling_thinking: bool,
 }
 
 /// Parses compatible models, optionally restricted to a live endpoint's model IDs.
@@ -105,6 +109,19 @@ pub fn parse_model_catalog(
                         .collect::<Vec<_>>()
                 })
                 .filter(|levels| !levels.is_empty());
+            let supports_disabling_thinking = metadata.reasoning
+                && metadata
+                    .reasoning_options
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|option| match option.kind.as_str() {
+                        "toggle" => true,
+                        "effort" => option.values.iter().any(|effort| {
+                            normalize_reasoning_effort(effort) == Some(ReasoningEffort::None)
+                        }),
+                        _ => false,
+                    });
             Some(DiscoveredModel {
                 model: Model::new(
                     metadata.id,
@@ -123,6 +140,7 @@ pub fn parse_model_catalog(
                     .iter()
                     .any(|value| value == "image"),
                 supports_thinking: metadata.reasoning,
+                supports_disabling_thinking,
             })
         })
         .collect::<Vec<_>>();

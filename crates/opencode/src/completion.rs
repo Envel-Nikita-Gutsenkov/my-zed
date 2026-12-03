@@ -80,15 +80,18 @@ pub async fn stream_completion(
             )
         }
         ApiProtocol::OpenAiChat => {
-            let effort = request
-                .thinking_allowed
-                .then(|| {
-                    request
-                        .thinking_effort
-                        .as_deref()
-                        .and_then(normalize_reasoning_effort)
-                })
-                .flatten();
+            // A `toggle` reasoning option has no effort value for "off", so the
+            // only way to disable reasoning is to send `reasoning_effort: none`.
+            let effort = if !request.thinking_allowed && config.model.supports_disabling_thinking {
+                Some(ReasoningEffort::None)
+            } else if request.thinking_allowed {
+                request
+                    .thinking_effort
+                    .as_deref()
+                    .and_then(normalize_reasoning_effort)
+            } else {
+                None
+            };
             let mut request = into_open_ai(
                 request,
                 model.id(),
@@ -114,9 +117,7 @@ pub async fn stream_completion(
                 .boxed())
         }
         ApiProtocol::OpenAiResponses => {
-            let supports_none = model
-                .supported_reasoning_effort_levels()
-                .is_some_and(|levels| levels.contains(&ReasoningEffort::None));
+            let supports_none = config.model.supports_disabling_thinking;
             let request = into_open_ai_response(
                 request,
                 model.id(),
@@ -259,6 +260,7 @@ mod tests {
                     ),
                     supports_images: false,
                     supports_thinking: protocol == ApiProtocol::Anthropic,
+                    supports_disabling_thinking: false,
                 };
                 let headers = CustomHeaders::new(vec![(
                     http::HeaderName::from_static("x-custom"),
@@ -297,6 +299,66 @@ mod tests {
                     })
                     .collect::<String>();
                 assert_eq!(text, "Hello", "{protocol:?}");
+                anyhow::Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chat_completion_sends_none_effort_when_thinking_is_disabled_and_supported() -> Result<()> {
+        for (supports_disabling_thinking, expected_effort) in [(true, Some("none")), (false, None)]
+        {
+            futures::executor::block_on(async move {
+                let client = FakeHttpClient::create(move |mut request| async move {
+                    let mut body = String::new();
+                    request.body_mut().read_to_string(&mut body).await?;
+                    let body: serde_json::Value = serde_json::from_str(&body)?;
+                    assert_eq!(body["reasoning_effort"].as_str(), expected_effort);
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from("data: [DONE]\n\n"))?)
+                });
+                let model = DiscoveredModel {
+                    model: crate::Model::new(
+                        "deepseek-v4.1-flash".into(),
+                        None,
+                        1000,
+                        Some(100),
+                        ApiProtocol::OpenAiChat,
+                        Some(vec![ReasoningEffort::Low, ReasoningEffort::High]),
+                        None,
+                        false,
+                    ),
+                    supports_images: false,
+                    supports_thinking: true,
+                    supports_disabling_thinking,
+                };
+                let headers = CustomHeaders::default();
+                stream_completion(
+                    client.as_ref(),
+                    CompletionConfig {
+                        model: &model,
+                        api_url: "https://opencode.ai/zen/go/",
+                        api_key: "test-key",
+                        provider_id: LanguageModelProviderId::new("opencode-go"),
+                        provider_name: LanguageModelProviderName::new("OpenCode Go"),
+                        custom_headers: &headers,
+                    },
+                    LanguageModelRequest {
+                        thinking_allowed: false,
+                        messages: vec![LanguageModelRequestMessage {
+                            role: Role::User,
+                            content: vec![MessageContent::Text("Hi".into())],
+                            cache: false,
+                            reasoning_details: None,
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
                 anyhow::Ok(())
             })?;
         }

@@ -440,6 +440,9 @@ impl OpenCodeLanguageModelProvider {
                     DiscoveredModel {
                         supports_images: true,
                         supports_thinking: model_supports_thinking(&custom_model),
+                        supports_disabling_thinking: custom_model
+                            .supported_reasoning_effort_levels()
+                            .is_some_and(|levels| levels.contains(&ReasoningEffort::None)),
                         model: custom_model,
                     },
                     subscription,
@@ -682,6 +685,7 @@ fn language_model(model: &DiscoveredModel, subscription: OpenCodeSubscription) -
         model,
         supports_images,
         supports_thinking,
+        supports_disabling_thinking,
     } = model;
     let supported_effort_levels = model
         .supported_reasoning_effort_levels()
@@ -726,9 +730,7 @@ fn language_model(model: &DiscoveredModel, subscription: OpenCodeSubscription) -
         supports_tools: model.supports_tools(),
         supports_images: *supports_images,
         supports_thinking: *supports_thinking,
-        supports_disabling_thinking: model
-            .supported_reasoning_effort_levels()
-            .is_some_and(|levels| levels.contains(&ReasoningEffort::None)),
+        supports_disabling_thinking: *supports_disabling_thinking,
         supported_effort_levels: supported_effort_levels.into(),
         tool_choice_support: LanguageModelToolChoiceSupport {
             auto: true,
@@ -1223,6 +1225,7 @@ mod tests {
                     model: test_model("old-model", ApiProtocol::Anthropic),
                     supports_images: true,
                     supports_thinking: false,
+                    supports_disabling_thinking: false,
                 }],
             );
         });
@@ -1246,6 +1249,7 @@ mod tests {
                 model: test_model("old-zen", ApiProtocol::Anthropic),
                 supports_images: true,
                 supports_thinking: false,
+                supports_disabling_thinking: false,
             }],
         );
         discovered_models.insert(
@@ -1254,6 +1258,7 @@ mod tests {
                 model: test_model("old-go", ApiProtocol::OpenAiChat),
                 supports_images: false,
                 supports_thinking: false,
+                supports_disabling_thinking: false,
             }],
         );
         let mut errors = HashMap::default();
@@ -1261,6 +1266,7 @@ mod tests {
             model: test_model("new-go", ApiProtocol::OpenAiChat),
             supports_images: true,
             supports_thinking: true,
+            supports_disabling_thinking: false,
         };
 
         apply_discovery_results(
@@ -1300,6 +1306,7 @@ mod tests {
             (vec![ReasoningEffort::None], None),
             (vec![], None),
         ] {
+            let supports_disabling_thinking = levels.contains(&ReasoningEffort::None);
             let model = language_model(
                 &DiscoveredModel {
                     model: opencode::Model::new(
@@ -1314,6 +1321,7 @@ mod tests {
                     ),
                     supports_images: false,
                     supports_thinking: true,
+                    supports_disabling_thinking,
                 },
                 OpenCodeSubscription::Zen,
             );
@@ -1500,6 +1508,61 @@ mod tests {
         assert_eq!(models[0].model.max_token_count(), 12345);
         assert_eq!(models[0].model.max_output_tokens(), Some(678));
         assert_eq!(models[0].model.protocol(), ApiProtocol::OpenAiChat);
+        assert!(!models[0].supports_disabling_thinking);
+    }
+
+    #[test]
+    fn test_parse_discovered_models_reads_disabling_thinking_from_reasoning_options() {
+        let models = parse_discovered_models(
+            r#"{
+                "opencode": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "models": {
+                        "toggle-model": {
+                            "id": "toggle-model",
+                            "name": "Toggle Model",
+                            "reasoning": true,
+                            "reasoning_options": [
+                                {"type":"toggle"},
+                                {"type":"effort","values":["low","high"]}
+                            ],
+                            "tool_call": true,
+                            "modalities": {"input":["text"],"output":["text"]},
+                            "limit": {"context": 1000}
+                        },
+                        "none-model": {
+                            "id": "none-model",
+                            "name": "None Model",
+                            "reasoning": true,
+                            "reasoning_options": [{"type":"effort","values":["none","high"]}],
+                            "tool_call": true,
+                            "modalities": {"input":["text"],"output":["text"]},
+                            "limit": {"context": 1000}
+                        },
+                        "effort-only-model": {
+                            "id": "effort-only-model",
+                            "name": "Effort Only Model",
+                            "reasoning": true,
+                            "reasoning_options": [{"type":"effort","values":["low","high","max"]}],
+                            "tool_call": true,
+                            "modalities": {"input":["text"],"output":["text"]},
+                            "limit": {"context": 1000}
+                        }
+                    }
+                }
+            }"#,
+            OpenCodeSubscription::Zen,
+        )
+        .unwrap();
+
+        let by_id = models
+            .iter()
+            .map(|model| (model.model.id(), model))
+            .collect::<HashMap<_, _>>();
+        assert!(by_id["toggle-model"].supports_thinking);
+        assert!(by_id["toggle-model"].supports_disabling_thinking);
+        assert!(by_id["none-model"].supports_disabling_thinking);
+        assert!(!by_id["effort-only-model"].supports_disabling_thinking);
     }
 
     #[test]
@@ -1592,6 +1655,7 @@ mod tests {
                 model: test_model("test-model", ApiProtocol::Anthropic),
                 supports_images: true,
                 supports_thinking: false,
+                supports_disabling_thinking: false,
             },
             OpenCodeSubscription::Go,
             cx,

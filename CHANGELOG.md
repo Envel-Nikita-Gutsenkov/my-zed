@@ -4,6 +4,17 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.45
+
+### Agent
+
+- OpenCode Zen models that can turn reasoning off (a `toggle` in the catalog, such
+  as `deepseek-v4.1-flash`) now show the thinking bulb in the message editor and
+  respect it: with the bulb off the request carries `reasoning_effort: "none"`
+  instead of silently thinking. Previously the catalog's `toggle` option was
+  ignored, so these models could only reason — and `Off` never appeared anywhere
+  because Zen advertises its effort levels explicitly (`low`…`max`, no `off`).
+
 ## 1.31.0-my.44
 
 ### Build
