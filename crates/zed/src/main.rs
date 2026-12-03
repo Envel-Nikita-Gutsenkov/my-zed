@@ -436,7 +436,7 @@ fn main() {
     }
 
     let session_id = Uuid::new_v4().to_string();
-    let cleanup_executor = app.background_executor().clone();
+    let cleanup_executor = app.background_executor();
     app.background_executor()
         .spawn({
             let executor = cleanup_executor;

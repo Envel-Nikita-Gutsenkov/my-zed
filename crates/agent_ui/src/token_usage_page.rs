@@ -17,6 +17,13 @@ use workspace::{
 /// The window every session's token usage is bucketed into for the timeline.
 const BUCKET_SECONDS: i64 = 3600;
 
+/// A row is flagged when it sent enough prompt tokens to matter, over enough
+/// requests for a cache to have been reusable, but almost none of them were
+/// cache reads.
+const CACHE_SUSPECT_MIN_PROMPT: u64 = 100_000;
+const CACHE_SUSPECT_MIN_REQUESTS: u64 = 5;
+const CACHE_SUSPECT_MAX_HIT_PERCENT: u64 = 20;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatsRange {
     Hour1,
@@ -196,6 +203,20 @@ impl DisplayRow {
                 .checked_div(prompt)
                 .unwrap_or(0)
         }
+    }
+
+    /// Flags a row whose prompt volume is large but almost none of it was read
+    /// from the provider cache. This is the signature of a history rewrite that
+    /// invalidated the prefix cache (or a provider that reports no cache reads),
+    /// and it is exactly the kind of spend that goes unnoticed in a plain table.
+    fn is_cache_suspect(&self) -> bool {
+        let prompt = self
+            .input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write);
+        prompt >= CACHE_SUSPECT_MIN_PROMPT
+            && self.requests >= CACHE_SUSPECT_MIN_REQUESTS
+            && self.cache_hit_percent() < CACHE_SUSPECT_MAX_HIT_PERCENT
     }
 }
 
@@ -555,8 +576,19 @@ impl TokenUsagePage {
                                             format_percent(row.cache_hit_percent())
                                         ))
                                         .size(LabelSize::Small)
-                                        .color(Color::Muted),
+                                        .color(if row.is_cache_suspect() {
+                                            Color::Warning
+                                        } else {
+                                            Color::Muted
+                                        }),
                                     )
+                                    .when(row.is_cache_suspect(), |this| {
+                                        this.child(
+                                            Label::new("cache miss")
+                                                .size(LabelSize::Small)
+                                                .color(Color::Warning),
+                                        )
+                                    })
                                     .child(
                                         Label::new(format_tokens(row.total()))
                                             .size(LabelSize::Small),
@@ -628,6 +660,14 @@ impl Render for TokenUsagePage {
                             .child(
                                 h_flex()
                                     .gap_2()
+                                    .child(
+                                        IconButton::new("token-usage-refresh", IconName::RotateCw)
+                                            .icon_size(IconSize::Small)
+                                            .tooltip(Tooltip::text("Refresh stats"))
+                                            .on_click(cx.listener(|page, _, _, cx| {
+                                                page.reload(cx);
+                                            })),
+                                    )
                                     .child(
                                         ToggleButtonGroup::single_row(
                                             "token-usage-range",

@@ -1364,6 +1364,16 @@
       "old_tool_use_input_turns": 2,
       // Keep only the newest read_file output per path.
       "keep_latest_read_per_path": true,
+      // Grid, in tool turns, on which history rewriting is allowed to happen.
+      // Between grid steps the request history is append-only, so providers
+      // that cache an unchanged prefix keep serving it at cache-read price.
+      // Default 32 is tuned for providers with a ~50x cache discount
+      // (DeepSeek-class); use 8-16 where the discount is only 4-6x.
+      "history_rewrite_quantum_turns": 32,
+      // Compress tool output once when it is produced (cargo test noise, git
+      // diff index lines, repeated lines, grep path grouping). Applied before
+      // the result is stored, so the stored history stays byte-stable.
+      "compress_tool_output": false,
       // Per-tool overrides for a single tool result's token limit. A value of 0
       // disables the limit for that tool.
       "tool_output_token_limits": {},

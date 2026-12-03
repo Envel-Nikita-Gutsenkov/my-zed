@@ -1,10 +1,12 @@
 name: Release
 
 # Builds installers for Linux and Windows and publishes them as a GitHub
-# Release. The Linux release is published as soon as the Linux build finishes;
-# the Windows installer is attached once that build completes, so Linux users do
-# not wait on the slower Windows job. Only the three most recent releases are
-# kept; older ones (and their tags) are pruned automatically after each publish.
+# Release. The Linux release *and* its latest.json manifest are published as soon
+# as the Linux build finishes; the Windows installer is attached (and the
+# manifest updated to include it) once that build completes, so Linux users do
+# not wait on the much slower Windows job. Only the three most recent releases
+# are kept; older ones (and their tags) are pruned automatically after each
+# successful Linux publish.
 #
 # Cache note: GitHub scopes caches per ref. A cache saved while building a tag
 # is only restorable by that same tag, so tag-triggered releases are always a
@@ -247,9 +249,63 @@ jobs:
             gh release upload "$tag" release-assets/* --clobber
           fi
 
+      # Publishing a Linux-only manifest here means the in-app updater works
+      # immediately after the Linux build, instead of sitting in "Failed to
+      # Update" until the Windows job (an hour or more) finishes. The Windows
+      # job rewrites the same latest.json with the extra asset later.
+      - name: Publish Linux release manifest
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          channel = os.environ["CHANNEL"]
+          commit = os.environ["COMMIT"]
+          repo = os.environ["GH_REPO"]
+          tag = f"v{version}"
+          build_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          def asset_entry(platform: str, path: Path):
+              sha256 = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      sha256.update(chunk)
+              return {
+                  "platform": platform,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{path.name}",
+                  "sha256": sha256.hexdigest(),
+                  "size": path.stat().st_size,
+                  "filename": path.name,
+              }
+
+          assets = [asset_entry("linux-x86_64", Path("release-assets/zed-linux-x86_64.tar.gz"))]
+          manifest = {
+              "version": version,
+              "channel": channel,
+              "commit": commit,
+              "build_date": build_date,
+              "assets": assets,
+          }
+          Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(Path("latest.json").read_text())
+          PY
+          gh release upload "v$VERSION" latest.json --clobber
+
   publish-windows:
     name: Publish Windows asset
     needs: [prepare, publish-linux, windows]
+    # A failed or cancelled Windows build must not invalidate an already
+    # published Linux release, so run only when the build itself succeeded.
+    if: ${{ needs.windows.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -279,78 +335,50 @@ jobs:
           done
           exit 1
 
-  manifest:
-    name: Publish release manifest
-    needs: [prepare, publish-linux, publish-windows]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      VERSION: ${{ needs.prepare.outputs.version }}
-      CHANNEL: ${{ needs.prepare.outputs.channel }}
-      COMMIT: ${{ github.sha }}
-    steps:
-      - name: Download built artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-
-      - name: Generate latest.json manifest
+      # Extend the Linux-only manifest with the Windows asset. The Linux entry is
+      # read back from the release so its checksum and size stay authoritative.
+      - name: Update latest.json with Windows asset
         shell: bash
         run: |
+          tag="v$VERSION"
+          rm -rf manifest && mkdir -p manifest
+          gh release download "$tag" --pattern latest.json --dir manifest --clobber || \
+            echo "no existing manifest, starting one"
           python3 - <<'PY'
-          import datetime
           import hashlib
           import json
           import os
           from pathlib import Path
 
           version = os.environ["VERSION"]
-          channel = os.environ["CHANNEL"]
-          commit = os.environ["COMMIT"]
           repo = os.environ["GH_REPO"]
           tag = f"v{version}"
-          build_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          exe = Path("dist/my-zed-x86_64.exe")
+          manifest_path = Path("manifest/latest.json")
 
-          platform_files = {
-              "linux-x86_64": Path("dist/linux-x86_64/zed-linux-x86_64.tar.gz"),
-              "windows-x86_64": Path("dist/windows-x86_64/my-zed-x86_64.exe"),
+          if manifest_path.is_file():
+              manifest = json.loads(manifest_path.read_text())
+          else:
+              manifest = {"version": version, "channel": "stable", "commit": "", "assets": []}
+
+          sha256 = hashlib.sha256()
+          with exe.open("rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  sha256.update(chunk)
+          windows_entry = {
+              "platform": "windows-x86_64",
+              "url": f"https://github.com/{repo}/releases/download/{tag}/{exe.name}",
+              "sha256": sha256.hexdigest(),
+              "size": exe.stat().st_size,
+              "filename": exe.name,
           }
-
-          assets = []
-          for platform, path in platform_files.items():
-              if not path.is_file():
-                  raise FileNotFoundError(f"Expected artifact not found: {path}")
-              sha256 = hashlib.sha256()
-              with path.open("rb") as f:
-                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                      sha256.update(chunk)
-              filename = path.name
-              assets.append({
-                  "platform": platform,
-                  "url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
-                  "sha256": sha256.hexdigest(),
-                  "size": path.stat().st_size,
-                  "filename": filename,
-              })
-
-          manifest = {
-              "version": version,
-              "channel": channel,
-              "commit": commit,
-              "build_date": build_date,
-              "assets": assets,
-          }
+          assets = [a for a in manifest.get("assets", []) if a.get("platform") != "windows-x86_64"]
+          assets.append(windows_entry)
+          manifest["assets"] = assets
 
           Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
           print(Path("latest.json").read_text())
           PY
-
-      - name: Upload latest.json to release
-        shell: bash
-        run: |
-          tag="v$VERSION"
           for attempt in 1 2 3; do
             if gh release upload "$tag" latest.json --clobber; then
               exit 0
@@ -362,8 +390,8 @@ jobs:
 
   prune:
     name: Prune old releases
-    needs: [publish-linux, publish-windows, manifest]
-    if: always()
+    needs: [publish-linux]
+    if: always() && needs.publish-linux.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:

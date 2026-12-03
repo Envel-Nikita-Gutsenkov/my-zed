@@ -4,6 +4,35 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.39
+
+### Agent
+
+- Widened the history-rewrite grid to 32 tool turns (from 8) and made it a
+  setting, `agent.token_savings.history_rewrite_quantum_turns`. DeepSeek-class
+  providers bill cache reads at a 50x discount, so one prefix rewrite only pays
+  for itself after ~50 cached turns; rewriting every 8 turns cost more than the
+  history it saved. Models with a 4-6x cache discount can lower the grid again.
+- Added optional `agent.token_savings.compress_tool_output` (off by default). It
+  compresses a tool result once, before it is appended to the history: passing
+  `cargo test` lines and git-diff bookkeeping are dropped, `grep` matches are
+  grouped by file and very long `find_path` listings are capped. Because the
+  rewrite happens at creation time, history stays append-only and the cache
+  prefix stays byte-stable; code, diffs and tool arguments are never touched.
+- Derive a stable per-conversation id and send it as `x-opencode-session` (plus
+  a `my-zed` user agent) to OpenCode-compatible endpoints, which route one
+  conversation to one cache shard by that header.
+- Token Usage page: added a refresh button and an anomaly badge for rows that
+  spend a lot of prompt tokens with almost no cache reads, so a broken cache is
+  visible without digging into a chart.
+
+### Build
+
+- The updater treats a missing release manifest as "nothing to update to"
+  instead of surfacing "Failed to Update".
+- Linux releases publish their manifest immediately; the Windows asset is
+  appended later, and a cancelled Windows build no longer blocks the release.
+
 ## 1.31.0-my.38
 
 ### Agent

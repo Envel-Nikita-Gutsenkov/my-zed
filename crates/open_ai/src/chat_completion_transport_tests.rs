@@ -56,6 +56,7 @@ fn streaming_transport_serializes_custom_requests_and_reports_done() {
             "https://example.com/v1",
             " secret ",
             &extra_headers,
+            None,
             &json!({"model": "custom/model", "provider_option": true}),
         )
         .await
@@ -103,6 +104,7 @@ fn streaming_transport_does_not_synthesize_done_at_eof() {
             "https://example.com/v1",
             "secret",
             &CustomHeaders::default(),
+            None,
             &json!({"model": "custom/model"}),
         )
         .await

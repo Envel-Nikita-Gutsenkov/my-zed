@@ -175,6 +175,163 @@ fn truncate_tool_result_to_token_limit(
     tool_result.content = content;
 }
 
+/// Minimum length of a tool result before semantic compression is worth doing.
+const COMPRESS_MIN_CHARS: usize = 2000;
+
+/// Rewrites a raw tool result into a shorter, equivalent form.
+///
+/// This runs exactly once, as the result is produced, so the stored history
+/// only ever grows: the compressed bytes are appended and never rewritten
+/// later. That keeps the request prefix byte-stable for providers that reuse an
+/// unchanged prefix (prompt caching).
+///
+/// The function is pure and idempotent (`compress(compress(x)) == compress(x)`)
+/// and never touches code, diffs, paths or tool arguments. Only noise that the
+/// model does not need is removed.
+fn compress_tool_output(tool_name: &str, raw: &str) -> Option<String> {
+    if raw.len() < COMPRESS_MIN_CHARS {
+        return None;
+    }
+
+    let compressed = match tool_name {
+        "terminal" => compress_terminal_output(raw),
+        "grep" => compress_grep_output(raw),
+        "find_path" => compress_find_path_output(raw),
+        _ => return None,
+    };
+
+    if compressed == raw {
+        None
+    } else {
+        Some(compressed)
+    }
+}
+
+/// Drops cargo-test `... ok` lines, collapses runs of identical lines and
+/// removes git-diff bookkeeping that carries no information for the model.
+fn compress_terminal_output(raw: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    // Pending run of identical lines, flushed with a `[xN]` suffix.
+    let mut run_line: Option<String> = None;
+    let mut run_len = 0usize;
+
+    let flush_run =
+        |lines: &mut Vec<String>, run_line: &mut Option<String>, run_len: &mut usize| {
+            if let Some(line) = run_line.take() {
+                if *run_len > 1 {
+                    lines.push(format!("{line} [x{run_len}]"));
+                } else {
+                    lines.push(line);
+                }
+            }
+            *run_len = 0;
+        };
+
+    for line in raw.lines() {
+        let trimmed = line.trim_end();
+        let is_passing_test = trimmed.ends_with(" ... ok");
+        let is_diff_noise = trimmed.starts_with("index ")
+            || trimmed.starts_with("similarity index ")
+            || trimmed.starts_with("old mode ")
+            || trimmed.starts_with("new mode ");
+        if is_passing_test || is_diff_noise {
+            continue;
+        }
+
+        match &run_line {
+            Some(existing) if existing == line => run_len += 1,
+            _ => {
+                flush_run(&mut lines, &mut run_line, &mut run_len);
+                run_line = Some(line.to_string());
+                run_len = 1;
+            }
+        }
+    }
+    flush_run(&mut lines, &mut run_line, &mut run_len);
+
+    let mut result = lines.join("\n");
+    if raw.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}
+
+/// Groups `path:line: text` matches under a single path heading, which avoids
+/// repeating long monorepo paths on every line.
+fn compress_grep_output(raw: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut last_path: Option<String> = None;
+
+    for line in raw.lines() {
+        // `path:line:text` — split on the first two colons that delimit the
+        // line number. Anything that does not parse is passed through
+        // untouched.
+        let parsed = line.find(':').and_then(|first| {
+            let rest = &line[first + 1..];
+            let second = rest.find(':')?;
+            let number = &rest[..second];
+            if number.chars().all(|c| c.is_ascii_digit()) && !number.is_empty() {
+                Some((&line[..first], number, &rest[second + 1..]))
+            } else {
+                None
+            }
+        });
+
+        match parsed {
+            Some((path, number, text)) if last_path.as_deref() == Some(path) => {
+                out.push(format!("  {number}:{text}"));
+            }
+            Some((path, number, text)) => {
+                if last_path.is_some() {
+                    out.push(String::new());
+                }
+                out.push(path.to_string());
+                out.push(format!("  {number}:{text}"));
+                last_path = Some(path.to_string());
+            }
+            None => {
+                out.push(line.to_string());
+                last_path = None;
+            }
+        }
+    }
+
+    let mut result = out.join("\n");
+    if raw.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}
+
+/// Keeps the first and last 25 paths of a very long listing.
+fn compress_find_path_output(raw: &str) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    const KEEP_EACH_SIDE: usize = 25;
+    // Already elided: leave it alone so re-running is a no-op.
+    if lines
+        .iter()
+        .any(|line| line.starts_with('[') && line.ends_with("paths omitted]"))
+    {
+        return raw.to_string();
+    }
+    if lines.len() <= KEEP_EACH_SIDE * 2 {
+        return raw.to_string();
+    }
+
+    let omitted = lines.len() - KEEP_EACH_SIDE * 2;
+    let mut result = String::new();
+    for line in lines.iter().take(KEEP_EACH_SIDE) {
+        result.push_str(line);
+        result.push('\n');
+    }
+    result.push_str(&format!("[{omitted} paths omitted]\n"));
+    for line in lines.iter().skip(lines.len() - KEEP_EACH_SIDE) {
+        result.push_str(line);
+        result.push('\n');
+    }
+    result
+}
+
 /// Applies the configured token-saving passes to an already-built request.
 ///
 /// The stored thread history is never modified; only this outgoing request is
@@ -217,8 +374,10 @@ fn apply_token_savings(
     // on every appended tool result rewrites an old message on every request
     // and produces 0% cache hits (measured against DeepSeek-style providers).
     let total_tool_turns = tool_message_indices.len();
+    let quantum_turns = settings.history_rewrite_quantum_turns.max(1);
 
-    let recent_tool_start = cache_stable_recent_start(total_tool_turns, settings.keep_recent_turns);
+    let recent_tool_start =
+        cache_stable_recent_start(total_tool_turns, settings.keep_recent_turns, quantum_turns);
     let old_tool_indices = &tool_message_indices[..recent_tool_start];
     let recent_cutoff_index = tool_message_indices
         .get(recent_tool_start)
@@ -243,8 +402,11 @@ fn apply_token_savings(
         // quantized boundary is 0 and every ephemeral result -- including the one
         // the model just requested -- would be replaced by a marker, and the pass
         // would rewrite the newest turn again on every subsequent request.
-        let ephemeral_recent_start =
-            cache_stable_recent_start(total_tool_turns, settings.ephemeral_tool_turns);
+        let ephemeral_recent_start = cache_stable_recent_start(
+            total_tool_turns,
+            settings.ephemeral_tool_turns,
+            quantum_turns,
+        );
         drop_ephemeral_tool_outputs(
             request_messages,
             &tool_message_indices,
@@ -286,8 +448,11 @@ fn apply_token_savings(
         // recent reasoning stays available; `strip_old_thinking_turns == 0`
         // falls back to `keep_recent_turns`.
         let thinking_cutoff_index = if settings.strip_old_thinking_turns > 0 {
-            let first_recent_tool =
-                cache_stable_recent_start(total_tool_turns, settings.strip_old_thinking_turns);
+            let first_recent_tool = cache_stable_recent_start(
+                total_tool_turns,
+                settings.strip_old_thinking_turns,
+                quantum_turns,
+            );
             tool_message_indices
                 .get(first_recent_tool)
                 .copied()
@@ -325,33 +490,55 @@ fn apply_token_savings(
             request_messages,
             total_tool_turns,
             settings.old_tool_use_input_turns,
+            quantum_turns,
         );
     }
 
     if settings.total_request_token_budget > 0 {
-        shrink_request_to_token_budget(request_messages, settings.total_request_token_budget);
+        shrink_request_to_token_budget(
+            request_messages,
+            settings.total_request_token_budget,
+            cache_stable_quantum_tokens(quantum_turns),
+        );
     }
 }
 
-/// Number of consecutive turns over which the history-rewriting passes keep
-/// the same boundary. Providers reuse their prompt cache only for byte-identical
-/// prefixes, so a boundary that moves on every turn destroys the cache on every
-/// request; quantizing it means most requests are a strict append of the
-/// previous one and only one request per quantum pays the full price.
-const CACHE_STABLE_QUANTUM_TURNS: usize = 8;
+/// Default number of consecutive turns over which the history-rewriting passes
+/// keep the same boundary. Providers reuse their prompt cache only for
+/// byte-identical prefixes, so a boundary that moves on every turn destroys the
+/// cache on every request; quantizing it means most requests are a strict append
+/// of the previous one and only one request per quantum pays the full price.
+///
+/// The default is deliberately wide. On providers where a cache read is ~50x
+/// cheaper than fresh input (DeepSeek-class pricing), one full re-read only pays
+/// for itself after roughly that many turns of cached reads, so rewriting more
+/// often than that costs more than it saves. Providers whose cache discount is
+/// small (4-6x) can lower `agent.token_savings.history_rewrite_quantum_turns`.
+///
+/// Only tests reference this directly; the runtime value comes from
+/// `agent.token_savings.history_rewrite_quantum_turns` (same default).
+#[cfg(test)]
+const DEFAULT_CACHE_STABLE_QUANTUM_TURNS: usize = 32;
 
-/// Token quantum for `total_request_token_budget`. Same idea as
-/// `CACHE_STABLE_QUANTUM_TURNS`, but for the amount of text shed from old
-/// messages so the truncation point only moves once per quantum.
-const CACHE_STABLE_QUANTUM_TOKENS: u64 = 8 * 1024;
+/// Mirrors `TokenSavingsSettings::default().history_rewrite_quantum_turns` so
+/// test fixtures stay in sync with the shipped default.
+#[cfg(test)]
+const DEFAULT_HISTORY_REWRITE_QUANTUM_TURNS: usize = 32;
+
+/// Token quantum for `total_request_token_budget`, derived from the turn quantum
+/// so both grids scale together: about 1 KiB of shed text per grid turn.
+fn cache_stable_quantum_tokens(quantum_turns: usize) -> u64 {
+    (quantum_turns.max(1) as u64) * 1024
+}
 
 /// Returns the index of the first message that a pass with `keep_recent_turns`
-/// should leave intact. For histories shorter than one quantum this is the exact
-/// sliding boundary; beyond that the shared grid `floor(total / quantum) * quantum`
-/// is used, so every pass derives its boundary from the same fixed grid value and
-/// all passes move together once per quantum instead of once per turn.
-fn cache_stable_recent_start(total: usize, keep_recent: usize) -> usize {
-    let quantum = CACHE_STABLE_QUANTUM_TURNS.max(1);
+/// should leave intact. For histories shorter than one quantum all messages are
+/// kept (`0`), so the prefix is byte-stable while the thread is still small.
+/// Beyond that the shared grid `floor(total / quantum) * quantum` is used, so
+/// every pass derives its boundary from the same fixed grid value and all passes
+/// move together once per quantum instead of once per turn.
+fn cache_stable_recent_start(total: usize, keep_recent: usize, quantum_turns: usize) -> usize {
+    let quantum = quantum_turns.max(1);
     if total < quantum {
         // Short histories are cheap and trimming them would only churn the
         // prefix, so keep everything until the first quantum is reached.
@@ -467,6 +654,7 @@ fn omit_old_tool_use_inputs(
     messages: &mut [LanguageModelRequestMessage],
     total_tool_turns: usize,
     keep_turns: usize,
+    quantum_turns: usize,
 ) {
     let tool_use_indices: Vec<usize> = messages
         .iter()
@@ -485,8 +673,8 @@ fn omit_old_tool_use_inputs(
     // tool-result count rather than this pass's own tool-use count: the two
     // counts differ by at most one for an in-flight turn, which is enough to
     // land on a different grid cell and rewrite a message on an extra turn.
-    let retain_start =
-        cache_stable_recent_start(total_tool_turns, keep_turns).min(tool_use_indices.len());
+    let retain_start = cache_stable_recent_start(total_tool_turns, keep_turns, quantum_turns)
+        .min(tool_use_indices.len());
     for &index in &tool_use_indices[..retain_start] {
         for content in &mut messages[index].content {
             let MessageContent::ToolUse(tool_use) = content else {
@@ -643,7 +831,9 @@ fn message_content_text_bytes(content: &MessageContent) -> usize {
 fn shrink_request_to_token_budget(
     request_messages: &mut [LanguageModelRequestMessage],
     budget_tokens: u64,
+    quantum_tokens: u64,
 ) {
+    let quantum_tokens = quantum_tokens.max(1);
     let total_tokens = estimate_request_tokens(request_messages);
     if total_tokens <= budget_tokens {
         return;
@@ -651,8 +841,8 @@ fn shrink_request_to_token_budget(
     // Shedding the exact excess would move the truncation point on every turn
     // and rewrite old messages, which invalidates the whole prompt cache. Round
     // the amount up to a fixed grid so the point only moves once per step.
-    let mut excess_tokens = (total_tokens - budget_tokens).div_ceil(CACHE_STABLE_QUANTUM_TOKENS)
-        * CACHE_STABLE_QUANTUM_TOKENS;
+    let mut excess_tokens =
+        (total_tokens - budget_tokens).div_ceil(quantum_tokens) * quantum_tokens;
 
     for message in request_messages.iter_mut().skip(1) {
         if excess_tokens == 0 {
@@ -5112,6 +5302,9 @@ impl Thread {
         );
         tool_event_stream.update_fields(|update| update.status(acp_v2::ToolCallStatus::InProgress));
         let supports_images = self.model().is_some_and(|model| model.supports_images());
+        let compress_output = AgentSettings::get_global(cx)
+            .token_savings
+            .compress_tool_output;
         let tool_result = tool.run(tool_input, tool_event_stream, cx);
         cx.foreground_executor().spawn(async move {
             let (is_error, output) = match tool_result.await {
@@ -5157,13 +5350,31 @@ impl Thread {
                 Err(output) => (true, output),
             };
 
+            let mut content = output.llm_output;
+            if compress_output {
+                content = content
+                    .into_iter()
+                    .map(|part| match part {
+                        LanguageModelToolResultContent::Text(text) => {
+                            match compress_tool_output(&tool_name, &text) {
+                                Some(compressed) => {
+                                    LanguageModelToolResultContent::Text(Arc::from(compressed))
+                                }
+                                None => LanguageModelToolResultContent::Text(text),
+                            }
+                        }
+                        other => other,
+                    })
+                    .collect();
+            }
+
             (
                 owning_message_ix,
                 LanguageModelToolResult {
                     tool_use_id,
                     tool_name,
                     is_error,
-                    content: output.llm_output,
+                    content,
                     output: Some(output.raw_output),
                 },
             )
@@ -8712,13 +8923,15 @@ mod tests {
         // The trimmed prefix must not move on every new tool turn, otherwise the
         // provider prefix cache is invalidated each step. It may only move when
         // the total crosses the quantization grid.
+        let quantum = DEFAULT_CACHE_STABLE_QUANTUM_TURNS;
         let keep = 4;
-        let last = cache_stable_recent_start(24, keep);
-        for total in 24..32 {
-            let boundary = cache_stable_recent_start(total, keep);
+        let grid = 3 * quantum;
+        let last = cache_stable_recent_start(grid, keep, quantum);
+        for total in grid..(grid + quantum) {
+            let boundary = cache_stable_recent_start(total, keep, quantum);
             assert_eq!(boundary, last, "boundary moved at total = {total}");
         }
-        let stepped = cache_stable_recent_start(32, keep);
+        let stepped = cache_stable_recent_start(grid + quantum, keep, quantum);
         assert!(stepped >= last, "boundary must be monotonic");
         assert_ne!(stepped, last, "boundary must advance at the grid step");
     }
@@ -8727,8 +8940,9 @@ mod tests {
     fn cache_stable_boundary_is_monotonic_and_non_negative() {
         for keep in [0usize, 1, 4, 6, 12] {
             let mut previous = 0;
-            for total in 0..96 {
-                let boundary = cache_stable_recent_start(total, keep);
+            for total in 0..(4 * DEFAULT_CACHE_STABLE_QUANTUM_TURNS) {
+                let boundary =
+                    cache_stable_recent_start(total, keep, DEFAULT_CACHE_STABLE_QUANTUM_TURNS);
                 assert!(
                     boundary >= previous,
                     "non-monotonic at total = {total}, keep = {keep}"
@@ -8738,6 +8952,21 @@ mod tests {
                     "boundary past end at total = {total}, keep = {keep}"
                 );
                 previous = boundary;
+            }
+        }
+    }
+
+    #[test]
+    fn cache_stable_boundary_keeps_short_history_intact() {
+        // Below the first grid step nothing is trimmed, so short histories are
+        // byte-stable and the newest tool result is never rewritten.
+        for total in 0..DEFAULT_CACHE_STABLE_QUANTUM_TURNS {
+            for keep in [0usize, 4, 8] {
+                assert_eq!(
+                    cache_stable_recent_start(total, keep, DEFAULT_CACHE_STABLE_QUANTUM_TURNS),
+                    0,
+                    "short history trimmed at total = {total}, keep = {keep}"
+                );
             }
         }
     }
@@ -9144,6 +9373,8 @@ mod tests {
                 ephemeral_tools: Vec::new(),
                 old_tool_use_input_turns: 0,
                 keep_latest_read_per_path: false,
+                history_rewrite_quantum_turns: DEFAULT_HISTORY_REWRITE_QUANTUM_TURNS,
+                compress_tool_output: false,
                 tool_output_token_limits: HashMap::default(),
             },
         }
@@ -9164,6 +9395,8 @@ mod tests {
             ephemeral_tools: Vec::new(),
             old_tool_use_input_turns: 0,
             keep_latest_read_per_path: false,
+            history_rewrite_quantum_turns: DEFAULT_HISTORY_REWRITE_QUANTUM_TURNS,
+            compress_tool_output: false,
             tool_output_token_limits: HashMap::default(),
         }
     }
@@ -9229,7 +9462,7 @@ mod tests {
         // The savings pass only rewrites the settled prefix on the cache-stability
         // grid, so build a whole number of quanta: the boundary then lands exactly
         // at `total - strip_old_thinking_turns`.
-        let total_turns = CACHE_STABLE_QUANTUM_TURNS * 2;
+        let total_turns = DEFAULT_CACHE_STABLE_QUANTUM_TURNS * 2;
         let keep_turns = 2;
         let mut messages = vec![system_message()];
         for turn in 0..total_turns {
@@ -9316,7 +9549,7 @@ mod tests {
 
     #[test]
     fn test_ephemeral_tool_outputs_drop_after_turns() {
-        let total_turns = CACHE_STABLE_QUANTUM_TURNS * 2;
+        let total_turns = DEFAULT_CACHE_STABLE_QUANTUM_TURNS * 2;
         let keep_turns = 2;
         let mut messages = vec![system_message()];
         for turn in 0..total_turns {
@@ -9357,7 +9590,7 @@ mod tests {
         // Below one quantum the quantized boundary is 0, which would otherwise
         // replace every ephemeral result -- including the one the model just
         // asked for -- with a marker.
-        let total_turns = CACHE_STABLE_QUANTUM_TURNS - 1;
+        let total_turns = DEFAULT_CACHE_STABLE_QUANTUM_TURNS - 1;
         let mut messages = vec![system_message()];
         for turn in 0..total_turns {
             messages.push(tool_result_message(
@@ -9392,7 +9625,7 @@ mod tests {
         // Rewriting a message that was already sent invalidates the provider's
         // prompt cache for everything after it, so the most recent turn is left
         // alone even when it repeats a path.
-        let total_turns = CACHE_STABLE_QUANTUM_TURNS * 2;
+        let total_turns = DEFAULT_CACHE_STABLE_QUANTUM_TURNS * 2;
         let mut messages = vec![system_message()];
         // The first two reads repeat a path inside the settled region; the rest
         // use unique paths so they cannot be deduped.
@@ -9469,7 +9702,7 @@ mod tests {
 
     #[test]
     fn test_old_tool_output_truncation() {
-        let total_turns = CACHE_STABLE_QUANTUM_TURNS * 2;
+        let total_turns = DEFAULT_CACHE_STABLE_QUANTUM_TURNS * 2;
         let mut messages = vec![system_message()];
         messages.push(tool_result_message("a", "terminal", &"x".repeat(1000)));
         for turn in 1..total_turns {
@@ -9525,8 +9758,11 @@ mod tests {
 
     #[test]
     fn test_token_savings_substantially_shrink_request() {
+        // The savings passes snap eviction to a grid of cache-stable turns, so the
+        // fixture has to span more than one grid step for old turns to settle.
+        let total_turns = DEFAULT_CACHE_STABLE_QUANTUM_TURNS * 2;
         let mut messages = vec![system_message()];
-        for turn in 0..10 {
+        for turn in 0..total_turns {
             messages.push(thinking_message(&"deliberation ".repeat(300)));
             messages.push(tool_use_message(
                 &format!("read-{turn}"),
@@ -9559,8 +9795,11 @@ mod tests {
         // per-tool truncation and recent-turn protection. This documents that
         // the older configuration leaves most of the request untouched.
         let mut user_settings = savings_settings();
-        user_settings.keep_recent_turns = 12;
+        // Keep almost everything: only the turns before the first grid step settle.
+        // The boundary is counted in tool results, and each turn emits two.
+        user_settings.keep_recent_turns = total_turns * 2 - 4;
         user_settings.old_tool_output_token_limit = 600;
+        user_settings.old_tool_use_input_turns = 0;
         user_settings.strip_old_thinking = true;
         user_settings.strip_old_thinking_turns = 40;
         let mut user_messages = messages.clone();
@@ -9627,7 +9866,7 @@ mod tests {
             settings.old_tool_use_input_turns = 1;
             settings.strip_old_thinking = true;
 
-            let total_results = CACHE_STABLE_QUANTUM_TURNS * 4;
+            let total_results = DEFAULT_CACHE_STABLE_QUANTUM_TURNS * 4;
             let mut history = vec![system_message()];
             for index in 0..total_results {
                 match index % 3 {
@@ -9688,7 +9927,7 @@ mod tests {
                             .any(|content| matches!(content, MessageContent::ToolResult(_)))
                     })
                     .count();
-                let bucket = results / CACHE_STABLE_QUANTUM_TURNS;
+                let bucket = results / DEFAULT_CACHE_STABLE_QUANTUM_TURNS;
                 let snapshot: Vec<String> =
                     messages.iter().map(|message| format!("{message:?}")).collect();
 
@@ -12688,5 +12927,141 @@ mod loop_guard_tests {
             assert!(times < REPEATED_TOOL_CALL_SKIP_AT);
             record_tool_result(&mut recent, &id, true, &format!("error {attempt}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tool_output_compression_tests {
+    use super::*;
+
+    fn pad_with_ok_lines(body: &str, count: usize) -> String {
+        let mut out = String::new();
+        for index in 0..count {
+            out.push_str(&format!("test module::case_{index} ... ok\n"));
+        }
+        out.push_str(body);
+        out
+    }
+
+    #[test]
+    fn short_output_is_left_alone() {
+        let raw = "running 1 test\ntest a ... ok\ntest result: ok. 1 passed\n";
+        assert_eq!(compress_tool_output("terminal", raw), None);
+    }
+
+    #[test]
+    fn unknown_tool_is_left_alone() {
+        let raw = "x\n".repeat(COMPRESS_MIN_CHARS);
+        assert_eq!(compress_tool_output("read_file", &raw), None);
+    }
+
+    #[test]
+    fn compression_is_idempotent() {
+        let terminal = pad_with_ok_lines(
+            "error: something broke\nerror: something broke\ntest result: FAILED. 3 passed; 1 failed\n",
+            100,
+        );
+        let once = compress_tool_output("terminal", &terminal).expect("should compress");
+        assert_eq!(compress_tool_output("terminal", &once), None);
+
+        let mut grep = String::new();
+        for index in 0..100 {
+            grep.push_str(&format!(
+                "crates/agent/src/thread.rs:{index}:let value = {index};\n"
+            ));
+        }
+        let once = compress_tool_output("grep", &grep).expect("should compress");
+        assert_eq!(compress_tool_output("grep", &once), None);
+
+        let listing: String = (0..80)
+            .map(|index| format!("crates/pkg/really_long_package_name/file_{index}.rs\n"))
+            .collect();
+        let once = compress_tool_output("find_path", &listing).expect("should compress");
+        assert_eq!(compress_tool_output("find_path", &once), None);
+    }
+
+    #[test]
+    fn cargo_test_keeps_failures_and_summary() {
+        let raw = pad_with_ok_lines(
+            "failures:\n    tests::broken\ntest tests::broken ... FAILED\n\ntest result: FAILED. 99 passed; 1 failed\n",
+            99,
+        );
+        let compressed = compress_tool_output("terminal", &raw).expect("should compress");
+        assert!(
+            !compressed.contains("... ok"),
+            "passing lines must be dropped"
+        );
+        assert!(compressed.contains("FAILED"));
+        assert!(compressed.contains("test result: FAILED"));
+    }
+
+    #[test]
+    fn identical_lines_are_collapsed_once() {
+        let raw = pad_with_ok_lines(&"warning: same warning\n".repeat(5), 100);
+        let compressed = compress_tool_output("terminal", &raw).expect("should compress");
+        assert!(
+            compressed.contains("warning: same warning [x5]"),
+            "{compressed}"
+        );
+        assert_eq!(compressed.matches("warning: same warning").count(), 1);
+    }
+
+    #[test]
+    fn git_diff_loses_only_bookkeeping_lines() {
+        let mut raw = String::from("diff --git a/x b/x\nindex 83db2a1..f91a2b3 100644\n");
+        raw.push_str("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n");
+        raw.push_str(&"filler line\n".repeat(300));
+        let compressed = compress_tool_output("terminal", &raw).expect("should compress");
+        assert!(!compressed.contains("index 83db2a1"), "{compressed}");
+        for kept in [
+            "diff --git a/x b/x",
+            "--- a/x",
+            "+++ b/x",
+            "@@ -1 +1 @@",
+            "-old",
+            "+new",
+        ] {
+            assert!(compressed.contains(kept), "missing {kept}");
+        }
+    }
+
+    #[test]
+    fn grep_matches_are_grouped_by_path() {
+        let mut raw = String::new();
+        for index in 0..100 {
+            raw.push_str(&format!(
+                "crates/agent/src/thread.rs:{index}:let value = {index};\n"
+            ));
+        }
+        let compressed = compress_tool_output("grep", &raw).expect("should compress");
+        assert_eq!(
+            compressed.matches("crates/agent/src/thread.rs").count(),
+            1,
+            "{compressed}"
+        );
+        assert!(compressed.contains("  99:let value = 99;"));
+    }
+
+    #[test]
+    fn find_path_keeps_both_ends() {
+        let listing: String = (0..80)
+            .map(|index| format!("crates/pkg/really_long_package_name/file_{index}.rs\n"))
+            .collect();
+        let compressed = compress_tool_output("find_path", &listing).expect("should compress");
+        assert!(compressed.contains("file_0.rs"));
+        assert!(compressed.contains("file_79.rs"));
+        assert!(!compressed.contains("file_40.rs"));
+        assert!(compressed.contains("[30 paths omitted]"));
+    }
+
+    /// Compression must not rewrite a result that is already stored: the same
+    /// input always yields the same bytes, which is what keeps the prompt
+    /// prefix stable across requests.
+    #[test]
+    fn repeated_compression_of_same_input_is_byte_stable() {
+        let raw = pad_with_ok_lines(&"line\n".repeat(2000), 10);
+        let first = compress_tool_output("terminal", &raw).expect("should compress");
+        let second = compress_tool_output("terminal", &raw).expect("should compress");
+        assert_eq!(first, second);
     }
 }

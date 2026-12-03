@@ -10,7 +10,7 @@ use futures::{AsyncBufReadExt, AsyncReadExt, StreamExt, io::BufReader, stream::B
 use http_client::{
     AsyncBody, CustomHeaders, HttpClient, Method, Request as HttpRequest, RequestBuilderExt,
     StatusCode,
-    http::{HeaderMap, HeaderValue},
+    http::{self, HeaderMap, HeaderValue},
 };
 use language_model_core::LanguageModelCompletionError;
 pub use language_model_core::ReasoningEffort;
@@ -785,6 +785,27 @@ pub struct Request {
     pub service_tier: Option<ServiceTier>,
 }
 
+/// Derives a stable per-conversation id from the opening message.
+///
+/// OpenCode Go uses it to route every request of one conversation to the same
+/// cache shard. Agent threads are append-only, so the opening message is
+/// byte-identical across turns while two conversations differ in it.
+fn conversation_session_id(request: &Request) -> Option<String> {
+    use std::hash::{Hash as _, Hasher as _};
+
+    // The first message is the agent system prompt and is identical across
+    // conversations, so hashing it would give every thread the same id. The
+    // first user message is unique to a conversation and never rewritten by
+    // the token-savings passes, which makes it a stable session key.
+    let seed = request.messages.iter().find_map(|message| match message {
+        RequestMessage::User { content } => Some(format!("{:?}", content)),
+        _ => None,
+    })?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
+}
+
 /// Selects the service tier for OpenAI requests.
 ///
 /// This maps to the top-level `service_tier` field on Responses and Chat
@@ -1040,7 +1061,14 @@ pub async fn non_streaming_chat_completion<RequestBody>(
 where
     RequestBody: Serialize + ?Sized,
 {
-    let request = chat_completion_request(provider_name, api_url, api_key, extra_headers, request)?;
+    let request = chat_completion_request(
+        provider_name,
+        api_url,
+        api_key,
+        extra_headers,
+        None,
+        request,
+    )?;
     let host = request.uri().host().unwrap_or(api_url).to_owned();
     let mut response = client
         .send(request)
@@ -1102,6 +1130,7 @@ pub async fn stream_chat_completion<RequestBody>(
     api_url: &str,
     api_key: &str,
     extra_headers: &CustomHeaders,
+    session_id: Option<&str>,
     request: &RequestBody,
 ) -> Result<
     BoxStream<'static, std::result::Result<ChatCompletionStreamEvent, RequestError>>,
@@ -1110,7 +1139,14 @@ pub async fn stream_chat_completion<RequestBody>(
 where
     RequestBody: Serialize + ?Sized,
 {
-    let request = chat_completion_request(provider_name, api_url, api_key, extra_headers, request)?;
+    let request = chat_completion_request(
+        provider_name,
+        api_url,
+        api_key,
+        extra_headers,
+        session_id,
+        request,
+    )?;
     let host = request.uri().host().unwrap_or(api_url).to_owned();
     let mut response = client
         .send(request)
@@ -1180,12 +1216,14 @@ pub async fn stream_completion(
     BoxStream<'static, Result<ResponseStreamEvent, LanguageModelCompletionError>>,
     RequestError,
 > {
+    let session_id = conversation_session_id(&request);
     let events = stream_chat_completion(
         client,
         provider_name,
         api_url,
         api_key,
         extra_headers,
+        session_id.as_deref(),
         &request,
     )
     .await?;
@@ -1241,6 +1279,7 @@ fn chat_completion_request<RequestBody>(
     api_url: &str,
     api_key: &str,
     extra_headers: &CustomHeaders,
+    session_id: Option<&str>,
     request: &RequestBody,
 ) -> std::result::Result<HttpRequest<AsyncBody>, RequestError>
 where
@@ -1250,12 +1289,34 @@ where
         provider: provider_name.to_string(),
         error,
     })?;
-    HttpRequest::builder()
+    let mut builder = HttpRequest::builder()
         .method(Method::POST)
         .uri(format!("{api_url}/chat/completions"))
         .header("Content-Type", "application/json")
         .header("Authorization", format!("Bearer {}", api_key.trim()))
-        .extra_headers(extra_headers)
+        .extra_headers(extra_headers);
+
+    // OpenCode Go pins a conversation to one cache shard using a session
+    // header. Without it requests for the same thread can be routed to
+    // different machines, which defeats prompt caching even when the
+    // conversation prefix is byte-stable. It also asks clients to identify
+    // themselves rather than replay a generic HTTP-library agent string.
+    // `insert` (not `append`) so a custom header cannot end up duplicated.
+    if provider_name.to_ascii_lowercase().contains("opencode") {
+        if let Some(headers) = builder.headers_mut() {
+            headers.insert(
+                http::header::USER_AGENT,
+                http::HeaderValue::from_static("my-zed/1.0"),
+            );
+            if let Some(session_id) = session_id {
+                if let Ok(value) = http::HeaderValue::from_str(session_id) {
+                    headers.insert("x-opencode-session", value);
+                }
+            }
+        }
+    }
+
+    builder
         .body(AsyncBody::from(body))
         .map_err(|error| RequestError::BuildRequestBody {
             provider: provider_name.to_string(),

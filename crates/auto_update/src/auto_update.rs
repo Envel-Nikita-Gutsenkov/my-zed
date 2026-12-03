@@ -761,7 +761,7 @@ impl AutoUpdater {
         os: &str,
         arch: &str,
         cx: &mut AsyncApp,
-    ) -> Result<(String, ManifestAsset)> {
+    ) -> Result<Option<(String, ManifestAsset)>> {
         let http_client = this.read_with(cx, |this, _| this.client.http_client());
         let manifest_url = Self::latest_manifest_url();
 
@@ -770,6 +770,14 @@ impl AutoUpdater {
             .await?;
         let mut body = Vec::new();
         response.body_mut().read_to_end(&mut body).await?;
+
+        // Releases of this fork are published per tag, and the manifest may be
+        // missing (older tag still marked as latest, or a cancelled publish).
+        // That is "nothing to update to", not an updater failure.
+        if response.status().as_u16() == 404 {
+            log::info!("Auto Update: no release manifest published at {manifest_url}");
+            return Ok(None);
+        }
 
         anyhow::ensure!(
             response.status().is_success(),
@@ -786,18 +794,19 @@ impl AutoUpdater {
             })?;
 
         let target_platform = format!("{os}-{arch}");
-        let asset = manifest
+        let Some(asset) = manifest
             .assets
             .into_iter()
             .find(|asset| asset.platform == target_platform)
-            .with_context(|| {
-                format!(
-                    "release manifest for {} does not contain an asset for platform {target_platform}",
-                    manifest.version
-                )
-            })?;
+        else {
+            log::info!(
+                "Auto Update: release manifest for {} has no asset for platform {target_platform}",
+                manifest.version
+            );
+            return Ok(None);
+        };
 
-        Ok((manifest.version, asset))
+        Ok(Some((manifest.version, asset)))
     }
 
     async fn update(this: Entity<Self>, cx: &mut AsyncApp) -> Result<()> {
@@ -819,8 +828,23 @@ impl AutoUpdater {
             cx.notify();
         });
 
-        let (fetched_version, fetched_asset) =
-            Self::get_fork_release_manifest(&this, OS, ARCH, cx).await?;
+        let Some((fetched_version, fetched_asset)) =
+            Self::get_fork_release_manifest(&this, OS, ARCH, cx).await?
+        else {
+            this.update(cx, |this, cx| {
+                this.status = match previous_status {
+                    AutoUpdateStatus::Updated { .. } => previous_status,
+                    _ => {
+                        if this.update_check_type.is_manual() {
+                            cx.emit(AutoUpdateEvent::UpToDate);
+                        }
+                        AutoUpdateStatus::Idle
+                    }
+                };
+                cx.notify();
+            });
+            return Ok(());
+        };
         let app_commit_sha = Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
         let newer_version = Self::check_if_fetched_version_is_newer(
             release_channel,

@@ -351,11 +351,36 @@ pub struct TokenSavingsSettingsContent {
     ///
     /// Default: true
     pub keep_latest_read_per_path: Option<bool>,
+    /// Size of the grid, in assistant turns, on which history rewriting is
+    /// allowed to happen. Between grid steps the request history is
+    /// append-only, so providers that cache an unchanged prefix keep serving
+    /// it at cache-read price. Rewriting happens at most once every this many
+    /// turns. `0` falls back to the default.
+    ///
+    /// A wide grid is much cheaper on providers where cache reads are far
+    /// cheaper than input (DeepSeek: 50x), because each rewrite forces a full
+    /// re-read of the prefix. A narrow grid suits providers with a smaller
+    /// cache discount (Grok, GLM: 4-6x).
+    ///
+    /// Default: 32
+    pub history_rewrite_quantum_turns: Option<usize>,
     /// Per-tool overrides for the token limit of a single tool result. Takes
     /// precedence over `tool_output_token_limit`. A value of `0` disables the
     /// limit for that tool.
     #[serde(default)]
     pub tool_output_token_limits: HashMap<String, u64>,
+    /// Compress a tool result once, as it is produced, before it is appended to
+    /// the history: drops passing test lines and git-diff bookkeeping, groups
+    /// `grep` matches by file and caps very long `find_path` listings.
+    ///
+    /// Because the result is rewritten only at creation time, the history stays
+    /// append-only and the request prefix stays byte-stable for prompt caching.
+    /// Code, diffs and tool arguments are never altered.
+    ///
+    /// Only results of at least 2000 bytes are touched.
+    ///
+    /// Default: false
+    pub compress_tool_output: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema, MergeFrom)]

@@ -202,7 +202,9 @@ pub struct TokenSavingsSettings {
     pub ephemeral_tools: Vec<String>,
     pub old_tool_use_input_turns: usize,
     pub keep_latest_read_per_path: bool,
+    pub history_rewrite_quantum_turns: usize,
     pub tool_output_token_limits: HashMap<String, u64>,
+    pub compress_tool_output: bool,
 }
 
 impl Default for TokenSavingsSettings {
@@ -224,7 +226,9 @@ impl Default for TokenSavingsSettings {
                 .collect(),
             old_tool_use_input_turns: 4,
             keep_latest_read_per_path: true,
+            history_rewrite_quantum_turns: 32,
             tool_output_token_limits: Default::default(),
+            compress_tool_output: false,
         }
     }
 }
@@ -979,7 +983,12 @@ impl Settings for AgentSettings {
                     ephemeral_tools: token_savings.ephemeral_tools,
                     old_tool_use_input_turns: token_savings.old_tool_use_input_turns.unwrap(),
                     keep_latest_read_per_path: token_savings.keep_latest_read_per_path.unwrap(),
+                    history_rewrite_quantum_turns: token_savings
+                        .history_rewrite_quantum_turns
+                        .filter(|turns| *turns > 0)
+                        .unwrap_or(32),
                     tool_output_token_limits: token_savings.tool_output_token_limits,
+                    compress_tool_output: token_savings.compress_tool_output.unwrap_or(false),
                 }
             },
             thread_maintenance: {
