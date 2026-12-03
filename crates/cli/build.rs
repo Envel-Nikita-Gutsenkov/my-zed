@@ -27,6 +27,17 @@ fn main() {
         println!("cargo:rustc-env=ZED_BUILD_ID={build_identifier}");
     }
 
+    // `--version` reads `RELEASE_VERSION`, which only the release workflow and
+    // `script/bundle-linux` set. Derive it from the checkout so a plain
+    // `cargo run`/`cargo build` does not report an empty version.
+    println!("cargo:rerun-if-env-changed=RELEASE_VERSION");
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/refs/tags");
+    println!("cargo:rerun-if-changed=../../.git/packed-refs");
+    if let Some(version) = release_version() {
+        println!("cargo:rustc-env=RELEASE_VERSION={version}");
+    }
+
     #[cfg(all(windows, feature = "cli"))]
     {
         println!("cargo:rerun-if-env-changed=RELEASE_CHANNEL");
@@ -34,4 +45,25 @@ fn main() {
 
         windows_resources::compile(false).expect("failed to compile Windows resources");
     }
+}
+
+/// Returns the version string of this build, e.g. `1.31.0-my.43`.
+///
+/// Prefers the environment of a real release, and otherwise asks the checkout
+/// which tag it is on (`v1.31.0-my.43` or `v1.31.0-my.43-3-gabc1234`).
+fn release_version() -> Option<String> {
+    if let Ok(version) = std::env::var("RELEASE_VERSION") {
+        return Some(version);
+    }
+
+    let output = Command::new("git")
+        .args(["describe", "--tags", "--match", "v*", "--abbrev=7"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let described = String::from_utf8_lossy(&output.stdout);
+    described.trim().strip_prefix('v').map(str::to_string)
 }

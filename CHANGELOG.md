@@ -4,6 +4,15 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.44
+
+### Build
+
+- `zed --version` of a build that was not produced by the release workflow or
+  `script/bundle-linux` (a plain `cargo build`/`cargo run`) now reports the fork
+  tag too, instead of an empty version. my.43 covered the About window this way;
+  the CLI now derives the same value from `git describe`.
+
 ## 1.31.0-my.43
 
 ### Build
