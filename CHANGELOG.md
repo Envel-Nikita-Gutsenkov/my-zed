@@ -4,6 +4,19 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.46
+
+### Agent
+
+- `Off` in the reasoning-effort menu of an OpenAI-compatible endpoint now really
+  turns reasoning off, also for endpoints that have no `none` level. Some
+  gateways spell "thinking off" as an effort literal instead of accepting an
+  omitted field (`Command Code` uses `off` and keeps thinking on without it), so
+  a model can declare `reasoning_effort_off: "off"` in
+  `language_models.openai_compatible`. Previously an explicit `Off` fell through
+  to the model default and thinking stayed on, and the parameter was omitted
+  entirely when the bulb was toggled off.
+
 ## 1.31.0-my.45
 
 ### Agent

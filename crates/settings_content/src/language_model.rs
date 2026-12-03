@@ -460,6 +460,11 @@ pub struct OpenAiCompatibleAvailableModel {
     pub max_output_tokens: Option<u64>,
     pub max_completion_tokens: Option<u64>,
     pub reasoning_effort: Option<OpenAiReasoningEffort>,
+    /// Literal sent as `reasoning_effort` when thinking is turned off, for
+    /// endpoints that spell "off" as an effort level instead of accepting an
+    /// omitted field (Command Code uses `"off"`). When unset the parameter is
+    /// omitted, which such gateways interpret as "reasoning on".
+    pub reasoning_effort_off: Option<String>,
     #[serde(default)]
     pub capabilities: OpenAiCompatibleModelCapabilities,
 }

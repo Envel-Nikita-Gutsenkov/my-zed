@@ -779,8 +779,11 @@ pub struct Request {
     pub tools: Vec<ToolDefinition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
+    /// Sent verbatim. Kept as a string rather than [`ReasoningEffort`] because
+    /// some gateways accept literals outside the OpenAI set (Command Code spells
+    /// "thinking off" as `off` and rejects `none`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<ReasoningEffort>,
+    pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<ServiceTier>,
 }

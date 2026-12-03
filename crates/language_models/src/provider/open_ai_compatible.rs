@@ -432,7 +432,11 @@ impl LanguageModelClient for OpenAiCompatibleLanguageModelProvider {
 
         if config.capabilities.chat_completions {
             let reasoning_effort = chat_completion_reasoning_effort(&request, &config);
-            let request = match into_open_ai(
+            // Gateways like Command Code treat a missing `reasoning_effort` as
+            // "reasoning on", so turning thinking off has to be spelled out.
+            let off_reasoning_effort =
+                chat_completion_off_reasoning_effort(reasoning_effort, &config);
+            let mut request = match into_open_ai(
                 request,
                 &config.name,
                 config.capabilities.parallel_tool_calls,
@@ -445,6 +449,7 @@ impl LanguageModelClient for OpenAiCompatibleLanguageModelProvider {
                 Ok(request) => request,
                 Err(error) => return async move { Err(error.into()) }.boxed(),
             };
+            request.reasoning_effort = off_reasoning_effort;
             let completions = self.stream_chat_completion(&request_limiter, request, cx);
             let executor = cx.background_executor().clone();
             async move {
@@ -568,6 +573,7 @@ fn discovered_models(ids: Vec<String>, default_max_tokens: u64) -> Vec<Available
             max_output_tokens: None,
             max_completion_tokens: None,
             reasoning_effort: None,
+            reasoning_effort_off: None,
             capabilities: Default::default(),
         })
         .collect()
@@ -657,12 +663,35 @@ fn chat_completion_reasoning_effort(
         return None;
     }
 
-    if request.thinking_allowed {
+    // An explicit `Off` in the effort picker means the same as switching the
+    // toggle off; without this it would fall through to the default effort and
+    // quietly turn thinking back on.
+    if !request.thinking_allowed || thinking_explicitly_off(request) {
+        None
+    } else {
         selected_thinking_reasoning_effort(request, model)
             .or_else(|| default_thinking_reasoning_effort(model))
-    } else {
-        None
     }
+}
+
+fn thinking_explicitly_off(request: &LanguageModelRequest) -> bool {
+    request
+        .thinking_effort
+        .as_deref()
+        .and_then(|effort| effort.parse::<open_ai::ReasoningEffort>().ok())
+        == Some(open_ai::ReasoningEffort::None)
+}
+
+/// Literal to send when thinking is off and the endpoint has no `none` level.
+/// Without an explicit value such gateways keep reasoning enabled.
+fn chat_completion_off_reasoning_effort(
+    reasoning_effort: Option<open_ai::ReasoningEffort>,
+    model: &AvailableModel,
+) -> Option<String> {
+    if reasoning_effort.is_some() || default_thinking_reasoning_effort(model).is_none() {
+        return None;
+    }
+    model.reasoning_effort_off.clone()
 }
 
 fn disable_response_thinking_for_none_effort(
@@ -689,6 +718,7 @@ mod tests {
             max_output_tokens: None,
             max_completion_tokens: None,
             reasoning_effort,
+            reasoning_effort_off: None,
             capabilities: ModelCapabilities {
                 chat_completions: false,
                 ..Default::default()
@@ -830,6 +860,50 @@ mod tests {
         };
 
         assert_eq!(chat_completion_reasoning_effort(&request, &model), None);
+    }
+
+    #[test]
+    fn chat_completion_reasoning_effort_treats_explicit_off_as_disabled() {
+        let model = available_model(Some(open_ai::ReasoningEffort::Medium));
+        let request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("none".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(chat_completion_reasoning_effort(&request, &model), None);
+        assert_eq!(
+            chat_completion_off_reasoning_effort(
+                None,
+                &available_model(Some(open_ai::ReasoningEffort::Medium))
+            ),
+            None,
+            "without a configured literal the parameter stays omitted"
+        );
+    }
+
+    #[test]
+    fn chat_completion_sends_configured_off_literal_only_when_disabled() {
+        let mut model = available_model(Some(open_ai::ReasoningEffort::Medium));
+        model.reasoning_effort_off = Some("off".to_string());
+
+        assert_eq!(
+            chat_completion_off_reasoning_effort(None, &model),
+            Some("off".to_string())
+        );
+        assert_eq!(
+            chat_completion_off_reasoning_effort(Some(open_ai::ReasoningEffort::High), &model),
+            None,
+            "an enabled effort must not be overridden by the off literal"
+        );
+
+        let mut plain = available_model(None);
+        plain.reasoning_effort_off = Some("off".to_string());
+        assert_eq!(
+            chat_completion_off_reasoning_effort(None, &plain),
+            None,
+            "models without thinking never receive an off literal"
+        );
     }
 
     #[test]
