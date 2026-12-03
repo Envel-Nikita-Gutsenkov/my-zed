@@ -416,8 +416,19 @@ fn describe_failure(
         detail
     };
 
+    // The legacy `main` wrapper reports success while printing only a
+    // deprecation notice; surface that explicitly instead of looking like a
+    // model or audio problem.
+    let legacy_wrapper = stderr.contains("is deprecated") && stderr.contains("whisper-cli");
+    let hint = if legacy_wrapper {
+        "; the app is running the legacy `main` wrapper instead of `whisper-cli`; \
+         reinstall the speech engine from the microphone menu"
+    } else {
+        ""
+    };
+
     format!(
-        "{name} failed ({status}); binary: {}; model: {}; audio: {}; output: {detail}",
+        "{name} failed ({status}); binary: {}; model: {}; audio: {}; output: {detail}{hint}",
         binary.display(),
         model.display(),
         wav_path.display(),

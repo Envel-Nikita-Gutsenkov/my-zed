@@ -292,10 +292,14 @@ pub fn whisper_binary() -> Option<PathBuf> {
 }
 
 /// Recursively searches `dir` for a file named like one of `names`.
+///
+/// Names are matched in the given priority order. Unpacked archives ship both
+/// the current `whisper-cli` and the legacy `main` wrapper, whose only job is
+/// to print a deprecation notice and exit with an error; `read_dir` order is
+/// arbitrary, so returning the first match regardless of name could select
+/// the wrapper and make every transcription fail.
 pub fn find_executable(dir: &Path, names: &[&str]) -> Option<PathBuf> {
-    // Unpacked archives keep their files in a single top-level directory, so the
-    // search has to be shallow but tolerant of that extra level.
-    fn search(dir: &Path, names: &[&str], depth: usize) -> Option<PathBuf> {
+    fn search(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
         let mut directories = Vec::new();
         for entry in std::fs::read_dir(dir).ok()?.flatten() {
             let path = entry.path();
@@ -308,16 +312,47 @@ pub fn find_executable(dir: &Path, names: &[&str]) -> Option<PathBuf> {
             let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
-            if names.iter().any(|name| name.eq_ignore_ascii_case(stem)) {
+            if name.eq_ignore_ascii_case(stem) {
                 return Some(path);
             }
         }
         directories
             .into_iter()
-            .find_map(|directory| search(&directory, names, depth - 1))
+            .find_map(|directory| search(&directory, name, depth - 1))
     }
 
-    search(dir, names, 3)
+    names.iter().find_map(|name| search(dir, name, 3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Archives ship the modern `whisper-cli` next to the legacy `main`
+    /// wrapper, which only prints a deprecation notice. `read_dir` order is
+    /// arbitrary, so the search must honour the name priority instead of
+    /// returning whichever file it happened to see first.
+    #[test]
+    fn prefers_whisper_cli_over_legacy_main_wrapper() {
+        let dir = std::env::temp_dir().join(format!(
+            "voice-input-binary-priority-{}",
+            std::process::id()
+        ));
+        let nested = dir.join("whisper-bin");
+        std::fs::create_dir_all(&nested).expect("create temp dir");
+        for name in ["main", "whisper-cli"] {
+            std::fs::write(nested.join(name), b"").expect("write decoy binary");
+        }
+
+        let found = find_executable(&dir, WHISPER_BINARY_NAMES);
+        std::fs::remove_dir_all(&dir).expect("clean temp dir");
+
+        let found = found.expect("whisper binary should be found");
+        assert_eq!(
+            found.file_name().and_then(|name| name.to_str()),
+            Some("whisper-cli")
+        );
+    }
 }
 
 /// Resolves the executable used for a local engine.

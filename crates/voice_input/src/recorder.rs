@@ -64,8 +64,10 @@ pub fn is_too_short(elapsed: Duration, content: &VoiceInputSettingsContent) -> b
 /// An in-progress microphone recording.
 pub struct Recorder {
     config: SupportedStreamConfig,
+    name: String,
     samples: Arc<Mutex<Vec<f32>>>,
     last_loud: Arc<Mutex<Instant>>,
+    peak: Arc<Mutex<f32>>,
     threshold: f32,
     stream: cpal::Stream,
     started_at: Instant,
@@ -103,7 +105,7 @@ impl Recorder {
         let mut attempted = 0usize;
         for (name, device) in candidate_devices(preferred) {
             attempted += 1;
-            match Self::start_on(&device, silence_threshold) {
+            match Self::start_on(&name, &device, silence_threshold) {
                 Ok(recorder) => {
                     log::info!("voice input: recording from microphone {name}");
                     return Ok(recorder);
@@ -128,10 +130,10 @@ impl Recorder {
     /// configurations it advertises. Some host backends report a default that
     /// they then refuse to start (stale PipeWire/PulseAudio nodes, busy HDMI
     /// inputs), so one rejected format should not fail the whole dictation.
-    fn start_on(device: &cpal::Device, silence_threshold: f32) -> Result<Self> {
+    fn start_on(name: &str, device: &cpal::Device, silence_threshold: f32) -> Result<Self> {
         let mut first_error = None;
         for config in input_config_candidates(device) {
-            match Self::open_stream(device, &config, silence_threshold) {
+            match Self::open_stream(name, device, &config, silence_threshold) {
                 Ok(recorder) => return Ok(recorder),
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -145,12 +147,14 @@ impl Recorder {
     }
 
     fn open_stream(
+        name: &str,
         device: &cpal::Device,
         config: &SupportedStreamConfig,
         silence_threshold: f32,
     ) -> Result<Self> {
         let samples = Arc::new(Mutex::new(Vec::new()));
         let last_loud = Arc::new(Mutex::new(Instant::now()));
+        let peak = Arc::new(Mutex::new(0.0_f32));
         let channels = config.channels() as usize;
         let sample_format = config.sample_format();
 
@@ -161,15 +165,20 @@ impl Recorder {
                 {
                     let samples = samples.clone();
                     let last_loud = last_loud.clone();
+                    let peak = peak.clone();
                     move |data, _: &_| {
                         let Some(mono) = to_mono_f32(sample_format, data, channels) else {
                             return;
                         };
-                        if peak(&mono) > silence_threshold {
+                        let frame_peak = peak_of(&mono);
+                        if frame_peak > silence_threshold {
                             *last_loud
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
                         }
+                        let mut recording_peak =
+                            peak.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *recording_peak = recording_peak.max(frame_peak);
                         let mut samples = samples
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -185,8 +194,10 @@ impl Recorder {
 
         Ok(Self {
             config: *config,
+            name: name.to_string(),
             samples,
             last_loud,
+            peak,
             threshold: silence_threshold,
             stream,
             started_at: Instant::now(),
@@ -221,12 +232,15 @@ impl Recorder {
     pub fn finish_samples(self) -> Result<(Vec<f32>, u32)> {
         let Self {
             config,
+            name,
             samples,
+            peak,
             stream,
             ..
         } = self;
         drop(stream);
 
+        let peak = *peak.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let samples = std::mem::take(
             &mut *samples
                 .lock()
@@ -234,6 +248,13 @@ impl Recorder {
         );
         if samples.is_empty() {
             anyhow::bail!("no audio was captured from the microphone");
+        }
+        if peak == 0.0 {
+            anyhow::bail!(
+                "\"{name}\" returned only digital silence, which usually means the selected \
+                 device is an output or a monitor rather than a microphone; pick another \
+                 input device in the voice input settings"
+            );
         }
 
         Ok((samples, config.sample_rate()))
@@ -328,53 +349,110 @@ pub fn input_devices() -> Vec<InputDeviceInfo> {
     }
 
     devices.sort_by(|left, right| {
-        right
-            .is_default
-            .cmp(&left.is_default)
+        device_rank(&left.name)
+            .cmp(&device_rank(&right.name))
+            .then_with(|| right.is_default.cmp(&left.is_default))
             .then_with(|| left.name.cmp(&right.name))
     });
     devices
 }
 
+/// Score used to order candidate devices, lowest first.
+///
+/// ALSA exposes a single `default` PCM that PipeWire wires to the default
+/// *sink*, so its name contains "Output" while it is still reported as an
+/// input device. Capturing from it records the monitor of whatever is playing
+/// — usually silence — which made dictation look broken. The PipeWire/Pulse
+/// server PCM is the real capture path, so it must win over that default.
+fn device_rank(name: &str) -> u8 {
+    let name = name.to_ascii_lowercase();
+    let is_output_like = ["output", "monitor", "speaker", "playback", "sink", "hdmi"]
+        .iter()
+        .any(|hint| name.contains(hint));
+    if name.contains("null") || name.contains("discard") {
+        4
+    } else if is_output_like {
+        3
+    } else if name.contains("pipewire") || name.contains("pulse") {
+        0
+    } else {
+        1
+    }
+}
+
 /// Input devices to try, in the order they should be attempted: the preferred
-/// ids first, then the system default, then every other input device the host
-/// enumerates. Duplicates are dropped by name so a device that is both the
-/// default and explicitly selected is only tried once.
+/// ids first, then every other input device the host enumerates, with
+/// output-like and null devices last.
+///
+/// Duplicates are dropped by name so a device that is both the default and
+/// explicitly selected is only tried once.
 fn candidate_devices(preferred: &[DeviceId]) -> Vec<(String, cpal::Device)> {
     let host = cpal::default_host();
-    let mut devices: Vec<(String, cpal::Device)> = Vec::new();
+    let mut devices: Vec<(u8, String, cpal::Device)> = Vec::new();
 
     for id in preferred {
         if let Some(device) = host.device_by_id(id) {
-            push_device(&mut devices, device);
+            push_device(&mut devices, device, true);
         }
     }
     if let Some(device) = host.default_input_device() {
-        push_device(&mut devices, device);
+        push_device(&mut devices, device, false);
     }
     match host.input_devices() {
         Ok(input_devices) => {
             for device in input_devices {
-                push_device(&mut devices, device);
+                push_device(&mut devices, device, false);
             }
         }
         Err(error) => log::warn!("voice input: could not enumerate microphones: {error}"),
     }
 
+    devices.sort_by_key(|(rank, _, _)| *rank);
+    if log::log_enabled!(log::Level::Debug) {
+        let names = devices
+            .iter()
+            .map(|(_, name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        log::debug!("voice input: microphone candidates: {names}");
+    }
     devices
+        .into_iter()
+        .map(|(_, name, device)| (name, device))
+        .collect()
 }
 
-fn push_device(devices: &mut Vec<(String, cpal::Device)>, device: cpal::Device) {
+/// Rank of one candidate; a preferred device is used first unless it is
+/// clearly not a microphone.
+///
+/// `voice_input.device` and the audio settings persist a device id, and an id
+/// saved as `alsa:default` points at ALSA's default PCM, which PipeWire wires
+/// to the default *sink*. Such a device is still offered to us as an input, so
+/// honouring the preference blindly records the monitor of the system output and
+/// produces silence. Falling back to ranked order is strictly better there,
+/// because no audio can be recovered from that selection.
+fn candidate_rank(name: &str, preferred: bool) -> u8 {
+    let rank = device_rank(name);
+    if preferred && rank < 3 { 0 } else { rank }
+}
+
+fn push_device(
+    devices: &mut Vec<(u8, String, cpal::Device)>,
+    device: cpal::Device,
+    preferred: bool,
+) {
     let name = device
         .description()
         .map(|description| description.name().to_string())
         .unwrap_or_else(|_| "unknown microphone".to_string());
-    if !devices.iter().any(|(existing, _)| *existing == name) {
-        devices.push((name, device));
+    if devices.iter().any(|(_, existing, _)| *existing == name) {
+        return;
     }
+    let rank = candidate_rank(&name, preferred);
+    devices.push((rank, name, device));
 }
 
-fn peak(samples: &[f32]) -> f32 {
+fn peak_of(samples: &[f32]) -> f32 {
     samples
         .iter()
         .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
@@ -449,8 +527,8 @@ mod tests {
 
     #[test]
     fn peak_tracks_loudest_sample() {
-        assert!((peak(&[0.1, -0.5, 0.2]) - 0.5).abs() < f32::EPSILON);
-        assert_eq!(peak(&[]), 0.0);
+        assert!((peak_of(&[0.1, -0.5, 0.2]) - 0.5).abs() < f32::EPSILON);
+        assert_eq!(peak_of(&[]), 0.0);
     }
 
     #[test]
@@ -497,5 +575,43 @@ mod tests {
         };
         assert!(is_too_short(Duration::from_millis(100), &content));
         assert!(!is_too_short(Duration::from_millis(600), &content));
+    }
+
+    #[test]
+    fn pipewire_server_outranks_the_alsa_output_default() {
+        // On PipeWire, ALSA's `default` PCM is the default *sink* even though the
+        // host reports it as an input; capturing it records silence.
+        let output = device_rank("Default ALSA Output (currently PipeWire Media Server)");
+        let server = device_rank("PipeWire Sound Server");
+        assert!(server < output, "{server} should rank before {output}");
+    }
+
+    #[test]
+    fn null_and_monitor_devices_rank_last() {
+        let real = device_rank("USB Microphone");
+        let null = device_rank("Discard all samples (playback) or generate zero samples (capture)");
+        let monitor = device_rank("output.monitor");
+        assert!(real < monitor, "{real} should rank before {monitor}");
+        assert!(monitor < null, "{monitor} should rank before {null}");
+    }
+
+    /// A saved `voice_input.device` of `alsa:default` used to win over every
+    /// other candidate, so dictation recorded the sink monitor and produced
+    /// silence. A preferred device must lose to the ranked order when it is
+    /// clearly not a microphone.
+    #[test]
+    fn preferred_output_device_does_not_beat_the_pipewire_server() {
+        let preferred_sink = candidate_rank(
+            "Default ALSA Output (currently PipeWire Media Server)",
+            true,
+        );
+        let server = candidate_rank("PipeWire Sound Server", false);
+        assert!(server < preferred_sink);
+    }
+
+    #[test]
+    fn preferred_real_microphone_still_comes_first() {
+        assert_eq!(candidate_rank("USB Microphone", true), 0);
+        assert_eq!(candidate_rank("PipeWire Sound Server", false), 0);
     }
 }

@@ -803,14 +803,23 @@ fn project_rows(
             );
             continue;
         };
-        let folders = metadata.folder_paths.ordered_paths();
-        for folder in folders {
-            let label = folder
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| folder.display().to_string());
-            push_breakdown(&mut rows, label.into(), breakdown);
-        }
+        // A thread records every folder the workspace had open when it was
+        // created, so adding a thread to each of those folders showed the same
+        // requests under every project and inflated the page totals. The
+        // thread's primary folder (the one it was created in) owns its usage.
+        let Some(folder) = metadata.folder_paths.ordered_paths().next() else {
+            push_breakdown(
+                &mut rows,
+                SharedString::from(UNKNOWN_PROJECT_LABEL),
+                breakdown,
+            );
+            continue;
+        };
+        let label = folder
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| folder.display().to_string());
+        push_breakdown(&mut rows, label.into(), breakdown);
     }
     rows
 }
@@ -903,6 +912,7 @@ fn merge_case_insensitive_providers(rows: Vec<DisplayRow>) -> Vec<DisplayRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::v2::schema as acp_v2;
 
     #[test]
     fn test_merge_case_insensitive_providers() {
@@ -932,5 +942,54 @@ mod tests {
         assert_eq!(merged[0].requests, 4583);
         assert_eq!(merged[0].input, 1100);
         assert_eq!(merged[0].cache_read, 5500);
+    }
+
+    fn breakdown() -> TokenUsageBreakdownRow {
+        TokenUsageBreakdownRow {
+            key: Some("thread".into()),
+            requests: 7,
+            input_tokens: 1_001,
+            output_tokens: 201,
+            cache_read_tokens: 5_000,
+            cache_write_tokens: 33,
+            saved_tokens: 9,
+        }
+    }
+
+    fn metadata(folders: &[&str]) -> agent::DbThreadMetadata {
+        agent::DbThreadMetadata {
+            id: acp_v2::SessionId::new("thread"),
+            parent_session_id: None,
+            title: "Thread".into(),
+            updated_at: chrono::Utc::now(),
+            created_at: Some(chrono::Utc::now()),
+            folder_paths: util::path_list::PathList::new(folders),
+            estimated_tokens: 0,
+        }
+    }
+
+    /// A thread records every folder the workspace had open when it was
+    /// created. Adding its whole usage to each folder showed the same requests
+    /// under every project and doubled the page totals while several folders
+    /// were open.
+    #[test]
+    fn thread_usage_is_attributed_to_its_primary_folder_only() {
+        let rows = project_rows(&[breakdown()], &[metadata(&["/work/main", "/work/other"])]);
+        assert_eq!(
+            rows.len(),
+            1,
+            "one thread must not fan out over several projects"
+        );
+        assert_eq!(rows[0].label.as_ref(), "main");
+        assert_eq!(rows[0].requests, 7);
+        assert_eq!(rows[0].input, 1_001);
+        assert_eq!(rows[0].cache_read, 5_000);
+    }
+
+    #[test]
+    fn thread_without_folders_lands_in_unknown_project() {
+        let rows = project_rows(&[breakdown()], &[metadata(&[])]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label.as_ref(), UNKNOWN_PROJECT_LABEL);
     }
 }
