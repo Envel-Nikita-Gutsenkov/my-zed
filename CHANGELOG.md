@@ -4,6 +4,32 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.48
+
+### Agent
+
+- Voice input now transcribes while you speak instead of only after you stop, so
+  the first words appear a few seconds into a dictation. The final pass
+  reconciles with what was already inserted instead of waiting on the whole take.
+- Dictation no longer gets lost. A take is tagged with a generation, so text
+  from an old take cannot land in the composer after you cleared it or started
+  another one (previously a slow transcription could pop up under the next
+  message). Stopping, discarding, and sending all cancel the in-flight take.
+- Local engines and the optional transcript cleanup now have timeouts. A model
+  that is too slow for the machine reports an error with a retry action instead
+  of hanging the take silently.
+- The microphone status row now shows a clear recording badge (language, elapsed
+  time, segment count), a transcribing progress counter, and a Discard action.
+- The microphone menu shows session statistics: how much audio was dictated, how
+  long transcription took, the realtime factor, and a warning when the selected
+  model cannot keep up with real time on this machine.
+- Added **Test Model** to the microphone menu: it transcribes two bundled short
+  clips (Russian and English) and reports speed and word-error rate, so you can
+  tell up front whether a model runs well on this device.
+- The default local model is now `whisper-small` instead of
+  `whisper-large-v3-turbo`, which measured at only ~2× realtime on a CPU-only
+  machine (a one-minute take took ~33 s).
+
 ## 1.31.0-my.47
 
 ### Agent

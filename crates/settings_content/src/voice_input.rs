@@ -21,7 +21,7 @@ pub const DEFAULT_CLOUD_TIMEOUT_SECS: u64 = 60;
 /// Extra attempts after the first failed cloud transcription request.
 pub const DEFAULT_CLOUD_RETRIES: u32 = 1;
 /// Default local model identifier (must match a built-in catalog entry).
-pub const DEFAULT_LOCAL_MODEL: &str = "whisper-large-v3-turbo";
+pub const DEFAULT_LOCAL_MODEL: &str = "whisper-small";
 
 /// Settings for dictating prompts into the agent panel with the microphone.
 ///
@@ -90,8 +90,9 @@ pub struct VoiceInputSettingsContent {
     /// How the transcript is inserted into the editor.
     pub insertion: Option<VoiceInputInsertion>,
     /// Post-process the finished transcript with the inline assistant model to
-    /// fix punctuation, casing and obvious recognition slips. Runs before the
-    /// text is inserted, so it applies whether or not streaming is enabled.
+    /// fix punctuation, casing and obvious recognition slips. The raw transcript
+    /// is shown as soon as it is ready; if the composer still holds exactly that
+    /// text, the corrected version replaces it once the model answers.
     ///
     /// Default: light
     pub correction: Option<VoiceInputCorrection>,
@@ -371,7 +372,7 @@ pub struct VoiceInputLocalSettingsContent {
     /// Which model to run. Built-in ids are listed by the microphone menu; any
     /// other value is passed to the engine unchanged.
     ///
-    /// Default: whisper-large-v3-turbo
+    /// Default: whisper-small
     pub model: Option<String>,
     /// Path to an existing model file or directory. When set it is used as-is,
     /// bypassing the built-in catalog and its download step, so any compatible

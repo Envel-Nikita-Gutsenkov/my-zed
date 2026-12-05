@@ -11,15 +11,18 @@
 //! from `voice_input.local` settings.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use futures::AsyncReadExt as _;
+use futures::{AsyncReadExt as _, AsyncWriteExt as _};
+use gpui::BackgroundExecutor;
 use http_client::{AsyncBody, HttpClient, Method, Request};
 use smol::process::Command;
 use util::ResultExt as _;
@@ -27,6 +30,7 @@ use util::ResultExt as _;
 use crate::VoiceInputLocalEngine;
 use crate::catalog::{self, Download, LocalEngine, LocalModelDef};
 use crate::settings::VoiceInputSettings;
+use crate::wav::wav_duration;
 
 /// Shared counters for an in-progress model download.
 #[derive(Clone, Debug, Default)]
@@ -242,6 +246,7 @@ pub async fn install_whisper_binary(
 
 /// Transcribes 16 kHz mono WAV audio with a local model.
 pub async fn transcribe_local(
+    executor: &BackgroundExecutor,
     settings: &VoiceInputSettings,
     wav: &[u8],
     prompt_context: Option<&str>,
@@ -271,25 +276,104 @@ pub async fn transcribe_local(
 
     let binary = catalog::resolve_binary(engine, binary_path)?;
     let wav_path = write_temp_wav(wav)?;
+    let timeout = local_timeout(wav);
     let result = match engine {
         LocalEngine::WhisperCpp => {
-            run_whisper_cpp(
+            // Loading a model costs seconds (a Large model takes ~10 s on CPU),
+            // so a per-chunk process made every dictation feel frozen.
+            // `whisper-server` keeps the model in memory; fall back to one-shot
+            // `whisper-cli` only if the server cannot be started.
+            let server = run_whisper_server(
+                executor,
                 &binary,
                 &model_path,
-                &wav_path,
+                wav,
                 &language,
                 local.threads(),
                 prompt_context,
-                extra_args,
             )
-            .await
+            .await;
+            match server {
+                Ok(Some(text)) => Ok(text),
+                Ok(None) => {
+                    run_whisper_cpp(
+                        executor,
+                        &binary,
+                        &model_path,
+                        &wav_path,
+                        &language,
+                        local.threads(),
+                        prompt_context,
+                        extra_args,
+                        timeout,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            }
         }
         LocalEngine::SherpaOnnx => {
-            run_sherpa_onnx(&binary, &model_path, &wav_path, extra_args).await
+            run_sherpa_onnx(
+                executor,
+                &binary,
+                &model_path,
+                &wav_path,
+                extra_args,
+                timeout,
+            )
+            .await
         }
     };
     std::fs::remove_file(&wav_path).log_err();
     result
+}
+
+/// Ceiling for one engine invocation.
+///
+/// A healthy on-device model runs faster than real time, so a multiple of the
+/// audio length is only reached by a stuck process (a model that does not fit
+/// in memory, a wedged decoder). Previously such a process blocked the
+/// dictation forever and the take silently vanished.
+fn local_timeout(wav: &[u8]) -> Duration {
+    let audio_secs = wav_duration(wav).as_secs_f64();
+    Duration::from_secs_f64((audio_secs * 6.0).clamp(60.0, 900.0))
+}
+
+/// Runs an engine process, killing it once `timeout` elapses.
+async fn output_with_timeout(
+    executor: &BackgroundExecutor,
+    mut command: Command,
+    binary: &Path,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    // Dropping the `output` future drops the child, which SIGKILLs it; without
+    // this a wedged model would keep running after the timeout fired.
+    command.kill_on_drop(true);
+    let child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("could not run {}", binary.display()))?;
+
+    let completed = {
+        match futures::future::select(Box::pin(child.output()), Box::pin(executor.timer(timeout)))
+            .await
+        {
+            futures::future::Either::Left((output, _)) => Some(output),
+            futures::future::Either::Right(_) => None,
+        }
+    };
+
+    match completed {
+        Some(output) => output.with_context(|| format!("could not run {}", binary.display())),
+        None => {
+            anyhow::bail!(
+                "{} did not finish within {}s and was stopped; the model is probably too slow for this device",
+                binary.display(),
+                timeout.as_secs()
+            )
+        }
+    }
 }
 
 fn catalog_engine(engine: VoiceInputLocalEngine) -> Result<LocalEngine> {
@@ -302,7 +386,262 @@ fn catalog_engine(engine: VoiceInputLocalEngine) -> Result<LocalEngine> {
     }
 }
 
+/// How long an idle model server is kept in memory before it is killed.
+///
+/// Reloading is expensive, but a Large model holds ~2 GB resident, so it must
+/// not sit around forever after the user stops dictating.
+const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
+struct WhisperServer {
+    port: u16,
+    child: smol::process::Child,
+    last_used: Instant,
+}
+
+impl Drop for WhisperServer {
+    fn drop(&mut self) {
+        // Dropping the child with `kill_on_drop` set would be enough, but being
+        // explicit also covers a server wedged in a request.
+        self.child.kill().ok();
+    }
+}
+
+fn servers() -> &'static Mutex<HashMap<String, WhisperServer>> {
+    static SERVERS: OnceLock<Mutex<HashMap<String, WhisperServer>>> = OnceLock::new();
+    SERVERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Transcribes through a long-lived `whisper-server` process.
+///
+/// Returns `Ok(None)` when the binary next to `whisper-cli` is missing, so the
+/// caller can fall back to a one-shot invocation.
+async fn run_whisper_server(
+    executor: &BackgroundExecutor,
+    binary: &Path,
+    model_path: &Path,
+    wav: &[u8],
+    language: &str,
+    threads: Option<usize>,
+    prompt_context: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(server_binary) = whisper_server_binary(binary) else {
+        return Ok(None);
+    };
+    let port = match ensure_whisper_server(executor, &server_binary, model_path, threads).await {
+        Ok(port) => port,
+        Err(error) => {
+            log::warn!("whisper-server unavailable, falling back to a one-shot run: {error:#}");
+            return Ok(None);
+        }
+    };
+    let text = request_whisper_server(port, wav, language, prompt_context, executor).await?;
+    if let Ok(mut servers) = servers().lock() {
+        if let Some(server) = servers.get_mut(&server_key(&server_binary, model_path)) {
+            server.last_used = Instant::now();
+        }
+    }
+    Ok(Some(text))
+}
+
+fn server_key(binary: &Path, model_path: &Path) -> String {
+    format!("{}|{}", binary.display(), model_path.display())
+}
+
+/// Locates `whisper-server` beside `whisper-cli` in the same install directory.
+fn whisper_server_binary(whisper_cli: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "whisper-server.exe"
+    } else {
+        "whisper-server"
+    };
+    let candidate = whisper_cli.with_file_name(name);
+    candidate.is_file().then_some(candidate)
+}
+
+async fn ensure_whisper_server(
+    executor: &BackgroundExecutor,
+    server_binary: &Path,
+    model_path: &Path,
+    threads: Option<usize>,
+) -> Result<u16> {
+    let key = server_key(server_binary, model_path);
+
+    if let Ok(mut servers) = servers().lock() {
+        servers.retain(|_, server| {
+            server.last_used.elapsed() < SERVER_IDLE_TIMEOUT
+                && server.child.try_status().ok().flatten().is_none()
+        });
+        if let Some(server) = servers.get_mut(&key) {
+            server.last_used = Instant::now();
+            return Ok(server.port);
+        }
+    }
+
+    let port = free_port()?;
+    let mut command = hidden_command(server_binary);
+    command
+        .arg("-m")
+        .arg(model_path)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        // Each chunk is short and independent; a carried context invites
+        // repetition loops, exactly like the one-shot CLI path.
+        .arg("-mc")
+        .arg("0")
+        .arg("-t")
+        .arg(threads.unwrap_or_else(default_threads).to_string());
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("could not run {}", server_binary.display()))?;
+
+    if let Err(error) = wait_for_server(executor, port, &mut child).await {
+        child.kill().ok();
+        return Err(error);
+    }
+
+    if let Ok(mut servers) = servers().lock() {
+        servers.insert(
+            key,
+            WhisperServer {
+                port,
+                child,
+                last_used: Instant::now(),
+            },
+        );
+    }
+    Ok(port)
+}
+
+fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|threads| threads.get())
+        .unwrap_or(4)
+        .min(8)
+}
+
+fn free_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .context("could not reserve a local port for whisper-server")?;
+    Ok(listener.local_addr()?.port())
+}
+
+async fn wait_for_server(
+    executor: &BackgroundExecutor,
+    port: u16,
+    child: &mut smol::process::Child,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Some(status) = child.try_status()? {
+            anyhow::bail!("whisper-server exited during startup ({status})");
+        }
+        if server_is_ready(port).await {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("whisper-server did not become ready within 120s");
+        }
+        executor.timer(Duration::from_millis(250)).await;
+    }
+}
+
+async fn server_is_ready(port: u16) -> bool {
+    let Ok(mut stream) = smol::net::TcpStream::connect(("127.0.0.1", port)).await else {
+        return false;
+    };
+    let request = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.is_ok() && response.starts_with(b"HTTP/1.1 200")
+}
+
+fn push_form_field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(value.as_bytes());
+    body.extend_from_slice(b"\r\n");
+}
+
+async fn request_whisper_server(
+    port: u16,
+    wav: &[u8],
+    language: &str,
+    prompt_context: Option<&str>,
+    executor: &BackgroundExecutor,
+) -> Result<String> {
+    let boundary = "----zedvoiceboundary";
+    let mut body = Vec::new();
+    push_form_field(&mut body, boundary, "response_format", "json");
+    push_form_field(&mut body, boundary, "language", language);
+    push_form_field(&mut body, boundary, "temperature", "0");
+    if let Some(context) = prompt_context.filter(|context| !context.trim().is_empty()) {
+        push_form_field(&mut body, boundary, "prompt", context);
+    }
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"chunk.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let header = format!(
+        "POST /inference HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let response = {
+        let request = async {
+            let mut stream = smol::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .context("could not reach whisper-server")?;
+            stream.write_all(header.as_bytes()).await?;
+            stream.write_all(&body).await?;
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await?;
+            Ok::<_, anyhow::Error>(response)
+        };
+        match futures::future::select(
+            Box::pin(request),
+            Box::pin(executor.timer(local_timeout(wav))),
+        )
+        .await
+        {
+            futures::future::Either::Left((response, _)) => response?,
+            futures::future::Either::Right(_) => {
+                anyhow::bail!(
+                    "whisper-server did not answer in time; the model is probably too slow for this device"
+                )
+            }
+        }
+    };
+
+    let body_start = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+        .ok_or_else(|| anyhow!("whisper-server returned a malformed response"))?;
+    let json: serde_json::Value = serde_json::from_slice(&response[body_start..])
+        .context("whisper-server returned invalid JSON")?;
+    Ok(json
+        .get("text")
+        .and_then(|text| text.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string())
+}
+
 async fn run_whisper_cpp(
+    executor: &BackgroundExecutor,
     binary: &Path,
     model_path: &Path,
     wav_path: &Path,
@@ -310,6 +649,7 @@ async fn run_whisper_cpp(
     threads: Option<usize>,
     prompt_context: Option<&str>,
     extra_args: &[String],
+    timeout: Duration,
 ) -> Result<String> {
     let mut command = hidden_command(binary);
     command
@@ -334,10 +674,7 @@ async fn run_whisper_cpp(
     }
     command.args(extra_args);
 
-    let output = command
-        .output()
-        .await
-        .with_context(|| format!("could not run {}", binary.display()))?;
+    let output = output_with_timeout(executor, command, binary, timeout).await?;
 
     if !output.status.success() {
         anyhow::bail!(
@@ -350,10 +687,12 @@ async fn run_whisper_cpp(
 }
 
 async fn run_sherpa_onnx(
+    executor: &BackgroundExecutor,
     binary: &Path,
     model_dir: &Path,
     wav_path: &Path,
     extra_args: &[String],
+    timeout: Duration,
 ) -> Result<String> {
     let tokens = model_dir.join("tokens.txt");
     let encoder = find_file(model_dir, "encoder")
@@ -363,16 +702,16 @@ async fn run_sherpa_onnx(
     let joiner = find_file(model_dir, "joiner")
         .ok_or_else(|| anyhow!("no joiner model found in {}", model_dir.display()))?;
 
-    let output = hidden_command(binary)
+    let mut command = hidden_command(binary);
+    command
         .arg(format!("--tokens={}", tokens.display()))
         .arg(format!("--encoder={}", encoder.display()))
         .arg(format!("--decoder={}", decoder.display()))
         .arg(format!("--joiner={}", joiner.display()))
         .args(extra_args)
-        .arg(wav_path)
-        .output()
-        .await
-        .with_context(|| format!("could not run {}", binary.display()))?;
+        .arg(wav_path);
+
+    let output = output_with_timeout(executor, command, binary, timeout).await?;
 
     if !output.status.success() {
         anyhow::bail!(

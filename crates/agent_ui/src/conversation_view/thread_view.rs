@@ -831,11 +831,19 @@ pub struct ThreadView {
     pub(crate) thread_search_bar: Option<Entity<super::thread_search_bar::ThreadSearchBar>>,
     pub(crate) thread_search_visible: bool,
     voice_input: voice_input_ui::VoiceInputState,
+    /// Bumped whenever the composer stops belonging to the dictation in flight:
+    /// a new recording, a discard, or a send. A transcription that finishes
+    /// after this must not insert anything, otherwise its text surfaced in a
+    /// composer the user had already cleared.
+    voice_generation: u64,
     /// The last dictation, kept so a failed or interrupted transcription can be
     /// resumed without re-recording.
     last_voice_take: Option<voice_input_ui::VoiceTake>,
     /// Inline status/error line shown in the composer instead of a status toast.
     voice_notice: Option<voice_input_ui::VoiceNotice>,
+    /// Text produced from audio while the user is still speaking, so the
+    /// composer fills in live instead of waiting for the whole take.
+    voice_live: voice_input_ui::VoiceLive,
 }
 
 impl Focusable for ThreadView {
@@ -1355,8 +1363,10 @@ impl ThreadView {
             message_editor,
             add_context_menu_handle: PopoverMenuHandle::default(),
             voice_input: voice_input_ui::VoiceInputState::Idle,
+            voice_generation: 0,
             last_voice_take: None,
             voice_notice: None,
+            voice_live: voice_input_ui::VoiceLive::default(),
             thinking_effort_menu_handle: PopoverMenuHandle::default(),
             fast_mode_menu_handle: PopoverMenuHandle::default(),
             project,
@@ -2405,6 +2415,15 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Sending clears the composer, so it no longer belongs to a dictation
+        // still being transcribed: bump the generation to keep that text out, and
+        // drop the take so a stale spinner or retry cannot resurface it later.
+        self.voice_generation += 1;
+        if self.voice_input.is_busy() {
+            self.voice_input = voice_input_ui::VoiceInputState::Idle;
+            self.last_voice_take = None;
+            self.voice_live = voice_input_ui::VoiceLive::default();
+        }
         let contents = self.resolve_message_contents(&message_editor, cx);
 
         self.thread_error.take();
@@ -5779,6 +5798,7 @@ impl ThreadView {
                             .when(fills_container, |this| this.flex_1())
                             .pt_1()
                             .pr_2p5()
+                            .children(self.render_voice_status(cx))
                             .children(self.render_voice_notice(cx))
                             .child(self.message_editor.clone())
                             .when(has_messages, |this| {

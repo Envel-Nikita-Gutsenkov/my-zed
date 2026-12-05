@@ -5,6 +5,8 @@
 //! stereo), so the captured samples are mixed down and resampled before being
 //! wrapped in a 16-bit PCM WAV container.
 
+use std::time::Duration;
+
 /// Target sample rate for transcription uploads.
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 
@@ -71,6 +73,16 @@ pub fn encode_wav(pcm: &[f32], sample_rate: u32) -> Vec<u8> {
     wav
 }
 
+/// Duration of a 16 kHz mono 16-bit PCM WAV file produced by [`encode_wav`].
+///
+/// Used for dictation throughput stats, where the audio length is the work
+/// being done and the wall time is what the user waits for.
+pub fn wav_duration(wav: &[u8]) -> Duration {
+    // 44-byte canonical header, then 16-bit samples.
+    let samples = wav.len().saturating_sub(44) / 2;
+    Duration::from_secs_f64(samples as f64 / TARGET_SAMPLE_RATE as f64)
+}
+
 /// Converts captured mono samples into a 16 kHz 16-bit PCM WAV file.
 pub fn to_transcription_wav(samples: &[f32], channels: usize, sample_rate: u32) -> Vec<u8> {
     let mono = downmix_to_mono(samples, channels);
@@ -101,6 +113,53 @@ pub fn split_and_encode(
 /// Encoded chunks are preceded and followed by this much audio so the model
 /// still hears a natural onset and release instead of a hard cut.
 const SILENCE_PADDING_SAMPLES: usize = 1_600; // 100 ms at 16 kHz
+
+/// A live split ends here so the model never loses the tail of a word.
+///
+/// Live dictation hands audio to the backend while the user is still speaking,
+/// so the cut has to look like the split between two final chunks: it lands on
+/// the quietest 10 ms frame of the last `LIVE_SPLIT_SEARCH` samples and keeps
+/// `LIVE_SPLIT_TAIL` samples back, so a word in progress stays in the pending
+/// audio instead of being transcribed half in one request and half in the next.
+const LIVE_SPLIT_SEARCH: Duration = Duration::from_millis(1_500);
+const LIVE_SPLIT_TAIL: Duration = Duration::from_millis(500);
+
+/// Chooses how many samples of `pending` (mono, already resampled to 16 kHz)
+/// can be sent for live transcription now.
+///
+/// Returns `0` when the tail is still too short to be worth a request, which
+/// also covers the case of a continuous stream with no audible pause.
+pub fn live_split_point(pending: &[f32], sample_rate: u32, silence_threshold: f32) -> usize {
+    let samples_per_ms = sample_rate as usize / 1_000;
+    let tail = LIVE_SPLIT_TAIL.as_millis() as usize * samples_per_ms;
+    if pending.len() <= tail {
+        return 0;
+    }
+
+    let end = pending.len() - tail;
+    let search = (LIVE_SPLIT_SEARCH.as_millis() as usize * samples_per_ms).min(end);
+    let frame = (10 * samples_per_ms).max(1);
+    let mut best = end;
+    let mut best_energy = f32::INFINITY;
+    let mut offset = end - search;
+    while offset + frame <= end {
+        let energy: f32 = pending[offset..offset + frame]
+            .iter()
+            .map(|sample| sample.abs())
+            .sum();
+        if energy < best_energy {
+            best_energy = energy;
+            best = offset + frame;
+        }
+        offset += frame;
+    }
+
+    // A pause shorter than a quiet frame still beats cutting through speech.
+    if best_energy > silence_threshold && end > 0 {
+        return end;
+    }
+    best
+}
 
 /// Range of `pcm` that contains speech, with a little padding. The end points
 /// snap to 10 ms frames so a trimmed chunk does not start mid-word.
@@ -202,6 +261,33 @@ mod tests {
         (0..len)
             .map(|index| if index % 2 == 0 { 0.6 } else { -0.6 })
             .collect()
+    }
+
+    #[test]
+    fn live_split_waits_for_enough_audio() {
+        let pcm = loud_signal(TARGET_SAMPLE_RATE as usize / 4);
+        assert_eq!(live_split_point(&pcm, TARGET_SAMPLE_RATE, 0.02), 0);
+    }
+
+    #[test]
+    fn live_split_prefers_a_pause() {
+        let rate = TARGET_SAMPLE_RATE as usize;
+        let mut pcm = loud_signal(rate * 8);
+        // 500 ms of near-silence near the end of the allowed region.
+        for sample in &mut pcm[rate * 6..rate * 6 + rate / 2] {
+            *sample = 0.0;
+        }
+        let split = live_split_point(&pcm, TARGET_SAMPLE_RATE, 0.02);
+        assert!(split > rate * 6, "split {split} should pass the pause");
+        assert!(split < pcm.len(), "split must keep the tail");
+    }
+
+    #[test]
+    fn live_split_never_cuts_the_tail() {
+        let pcm = loud_signal(TARGET_SAMPLE_RATE as usize * 8);
+        let split = live_split_point(&pcm, TARGET_SAMPLE_RATE, 0.02);
+        let tail = LIVE_SPLIT_TAIL.as_millis() as usize * (TARGET_SAMPLE_RATE as usize / 1_000);
+        assert!(split + tail <= pcm.len());
     }
 
     #[test]

@@ -5,8 +5,9 @@ name: Release
 # as the Linux build finishes; the Windows installer is attached (and the
 # manifest updated to include it) once that build completes, so Linux users do
 # not wait on the much slower Windows job. Only the three most recent releases
-# are kept; older ones (and their tags) are pruned automatically after each
-# successful Linux publish.
+# are kept; older ones are pruned automatically after each successful Linux
+# publish. Git tags are kept forever: they are what `git describe` and the
+# release jobs use to name a build.
 #
 # Cache note: GitHub scopes caches per ref. A cache saved while building a tag
 # is only restorable by that same tag, so tag-triggered releases are always a
@@ -36,11 +37,12 @@ on:
       - "v*"
 
 concurrency:
-  # One global group: a new release supersedes any older in-flight one. Per-ref
-  # groups let several tag builds run at once, where they compete for the same
-  # disk and runners and usually fail.
+  # One global group keeps release builds from competing for runners and disk.
+  # A new run waits for the in-flight one instead of cancelling it: a cancelled
+  # run leaves its tag without a release (and without `latest.json`), so the
+  # in-app updater reports "up to date" even though the tag exists.
   group: release
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -398,7 +400,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Prune old releases (keep latest 3)
+      - name: Prune old releases (keep latest 3, keep their tags)
         shell: bash
         run: |
           gh release list --limit 200 --json tagName,createdAt \
@@ -406,5 +408,5 @@ jobs:
           while read -r tag; do
             [[ -z "$tag" ]] && continue
             echo "Deleting old release $tag"
-            gh release delete "$tag" --yes --cleanup-tag || true
+            gh release delete "$tag" --yes || true
           done

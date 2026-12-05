@@ -11,7 +11,9 @@ mod correction;
 mod downloads;
 mod local;
 mod recorder;
+mod sample;
 mod settings;
+mod stats;
 mod text;
 mod transcribe;
 mod wav;
@@ -39,6 +41,7 @@ pub use local::{DownloadProgress, ensure_model, models_dir as local_models_dir, 
 pub use recorder::{
     AutoStopReason, InputDeviceInfo, Recorder, auto_stop_reason, input_devices, is_too_short,
 };
+pub use sample::{DictationSample, SAMPLES, sample, word_error_rate};
 pub use settings::VoiceInputSettings;
 pub use settings_content::{
     DEFAULT_CHUNK_SECS, DEFAULT_CLOUD_RETRIES, DEFAULT_CLOUD_TIMEOUT_SECS, DEFAULT_CONTEXT_CHARS,
@@ -46,6 +49,11 @@ pub use settings_content::{
     DEFAULT_SILENCE_TIMEOUT_SECS, VoiceInputCloudSettingsContent, VoiceInputCorrection,
     VoiceInputEngine, VoiceInputInsertion, VoiceInputLocalEngine, VoiceInputLocalSettingsContent,
     VoiceInputRouting, VoiceInputSettingsContent,
+};
+pub use stats::{
+    ModelTiming, VoiceStats, is_slower_than_realtime, realtime_factor, record_chunk,
+    record_correction, record_take, record_take_discarded, record_take_failure,
+    reset as reset_stats, snapshot as stats_snapshot,
 };
 pub use text::{append_chunk, clean_chunk, needs_leading_space, prompt_tail};
 pub use transcribe::{CloudParams, keychain_endpoint, parse_credential_api_key, transcribe_cloud};
@@ -56,7 +64,8 @@ pub fn model_is_downloaded(settings: &VoiceInputSettings, model: &LocalModelDef)
 }
 
 pub use wav::{
-    TARGET_SAMPLE_RATE, encode_wav, split_and_encode, split_mono_and_encode, to_transcription_wav,
+    TARGET_SAMPLE_RATE, encode_wav, live_split_point, split_and_encode, split_mono_and_encode,
+    to_transcription_wav, wav_duration,
 };
 
 /// Registers voice input settings with the settings store.
@@ -105,7 +114,7 @@ pub fn transcribe(
                         .with_prompt_context(prompt_context);
                     transcribe_cloud(&background, &*http_client, &params, &wav).await
                 } else {
-                    transcribe_local(&settings, &wav, prompt_context.as_deref()).await
+                    transcribe_local(&background, &settings, &wav, prompt_context.as_deref()).await
                 }
             }
         }

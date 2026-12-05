@@ -260,6 +260,34 @@ impl Recorder {
         Ok((samples, config.sample_rate()))
     }
 
+    /// Number of samples captured so far.
+    ///
+    /// Cheaper than [`Self::snapshot_samples`] and enough to decide whether a
+    /// live transcription pass has enough new audio to be worth running.
+    pub fn sample_count(&self) -> usize {
+        self.samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Copies the samples captured so far without disturbing the recording.
+    ///
+    /// Live dictation uses this to transcribe audio while the user is still
+    /// speaking, so the first words appear long before the microphone is
+    /// stopped instead of after the whole take is processed.
+    pub fn snapshot_samples(&self) -> Vec<f32> {
+        self.samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Sample rate of the captured stream.
+    pub fn sample_rate(&self) -> u32 {
+        self.config.sample_rate()
+    }
+
     /// Stops the stream and returns a 16 kHz mono WAV of the recording.
     pub fn finish(self) -> Result<Vec<u8>> {
         let (samples, sample_rate) = self.finish_samples()?;

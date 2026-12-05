@@ -113,7 +113,8 @@ pub const LOCAL_MODELS: &[LocalModelDef] = &[
     LocalModelDef {
         id: "whisper-large-v3-turbo",
         name: "Whisper Large v3 Turbo (whisper.cpp)",
-        description: "Recommended default. Multilingual, near-large accuracy at turbo speed.",
+        description: "Multilingual, near-large accuracy but the slowest option on CPU. Only pick \
+                      it on a machine that keeps up with real time.",
         engine: LocalEngine::WhisperCpp,
         approx_size: "~1.6 GB",
         download: whisper_cpp_model(
@@ -146,7 +147,8 @@ pub const LOCAL_MODELS: &[LocalModelDef] = &[
     LocalModelDef {
         id: "whisper-small",
         name: "Whisper Small (whisper.cpp)",
-        description: "Good accuracy at moderate speed. Fits comfortably in RAM.",
+        description: "Recommended default. Multilingual, good accuracy and several times faster \
+                      than real time on a typical CPU.",
         engine: LocalEngine::WhisperCpp,
         approx_size: "~466 MB",
         download: whisper_cpp_model(
@@ -178,7 +180,7 @@ pub const LOCAL_MODELS: &[LocalModelDef] = &[
     },
 ];
 
-pub const DEFAULT_LOCAL_MODEL: &str = "whisper-large-v3-turbo";
+pub const DEFAULT_LOCAL_MODEL: &str = "whisper-small";
 
 pub fn local_model(id: &str) -> Option<&'static LocalModelDef> {
     LOCAL_MODELS.iter().find(|model| model.id == id)

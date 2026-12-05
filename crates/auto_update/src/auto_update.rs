@@ -775,7 +775,11 @@ impl AutoUpdater {
         // missing (older tag still marked as latest, or a cancelled publish).
         // That is "nothing to update to", not an updater failure.
         if response.status().as_u16() == 404 {
-            log::info!("Auto Update: no release manifest published at {manifest_url}");
+            // Either no release has been published yet, or the newest published
+            // release predates a tag whose publish workflow was cancelled. Both
+            // look like "nothing to update to" from here, so log loudly enough
+            // that a missing release is diagnosable.
+            log::warn!("Auto Update: no release manifest published at {manifest_url}");
             return Ok(None);
         }
 
@@ -846,6 +850,9 @@ impl AutoUpdater {
             return Ok(());
         };
         let app_commit_sha = Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
+        log::info!(
+            "Auto Update: latest published release is {fetched_version}, installed version is {installed_version}"
+        );
         let newer_version = Self::check_if_fetched_version_is_newer(
             release_channel,
             app_commit_sha,
