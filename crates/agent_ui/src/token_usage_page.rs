@@ -24,6 +24,10 @@ const CACHE_SUSPECT_MIN_PROMPT: u64 = 100_000;
 const CACHE_SUSPECT_MIN_REQUESTS: u64 = 5;
 const CACHE_SUSPECT_MAX_HIT_PERCENT: u64 = 20;
 
+/// Upper bound on table rows kept in memory for one range; the totals are
+/// computed before this cut so they still describe everything in range.
+const MAX_DISPLAY_ROWS: usize = 200;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatsRange {
     Hour1,
@@ -337,14 +341,7 @@ impl TokenUsagePage {
                 rows = merge_case_insensitive_providers(rows);
             }
 
-            rows.retain(|row| row.total() > 0);
-            rows.sort_by_key(|row| std::cmp::Reverse(row.total()));
-            rows.truncate(200);
-
-            let mut totals = Totals::default();
-            for row in &rows {
-                totals.add(row);
-            }
+            let (rows, totals) = displayed_rows(rows, MAX_DISPLAY_ROWS);
 
             this.update(cx, |page, cx| {
                 page.totals = totals;
@@ -909,6 +906,25 @@ fn merge_case_insensitive_providers(rows: Vec<DisplayRow>) -> Vec<DisplayRow> {
     merged.into_values().collect()
 }
 
+/// Sorts rows by size, drops empty ones, and returns both the rows worth
+/// showing and the totals over every row in range.
+///
+/// Totals must not depend on how many rows fit in the table: computing them
+/// after the cut under-reported spend for wide ranges, where many threads or
+/// projects are in range but only a couple hundred rows are kept.
+fn displayed_rows(mut rows: Vec<DisplayRow>, limit: usize) -> (Vec<DisplayRow>, Totals) {
+    rows.retain(|row| row.total() > 0);
+    rows.sort_by_key(|row| std::cmp::Reverse(row.total()));
+
+    let mut totals = Totals::default();
+    for row in &rows {
+        totals.add(row);
+    }
+
+    rows.truncate(limit);
+    (rows, totals)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -942,6 +958,40 @@ mod tests {
         assert_eq!(merged[0].requests, 4583);
         assert_eq!(merged[0].input, 1100);
         assert_eq!(merged[0].cache_read, 5500);
+    }
+
+    fn row(label: &str, input: u64) -> DisplayRow {
+        DisplayRow {
+            label: label.into(),
+            requests: 1,
+            input,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            saved: 0,
+        }
+    }
+
+    #[test]
+    fn totals_cover_rows_beyond_the_display_limit() {
+        let rows = (0..250).map(|i| row("t", i + 1)).collect();
+        let (displayed, totals) = displayed_rows(rows, MAX_DISPLAY_ROWS);
+
+        assert_eq!(displayed.len(), MAX_DISPLAY_ROWS);
+        // Largest rows are kept first.
+        assert_eq!(displayed[0].input, 250);
+        assert_eq!(totals.requests, 250);
+        assert_eq!(totals.input, 250 * 251 / 2);
+    }
+
+    #[test]
+    fn empty_rows_are_dropped_from_totals() {
+        let rows = vec![row("empty", 0), row("used", 10)];
+        let (displayed, totals) = displayed_rows(rows, MAX_DISPLAY_ROWS);
+
+        assert_eq!(displayed.len(), 1);
+        assert_eq!(displayed[0].label.as_ref(), "used");
+        assert_eq!(totals.input, 10);
     }
 
     fn breakdown() -> TokenUsageBreakdownRow {

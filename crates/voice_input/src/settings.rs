@@ -11,6 +11,11 @@ impl VoiceInputSettings {
     pub fn content(&self) -> &VoiceInputSettingsContent {
         &self.content
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_content(content: VoiceInputSettingsContent) -> Self {
+        Self { content }
+    }
 }
 
 impl Settings for VoiceInputSettings {

@@ -21,7 +21,7 @@ pub const DEFAULT_CLOUD_TIMEOUT_SECS: u64 = 60;
 /// Extra attempts after the first failed cloud transcription request.
 pub const DEFAULT_CLOUD_RETRIES: u32 = 1;
 /// Default local model identifier (must match a built-in catalog entry).
-pub const DEFAULT_LOCAL_MODEL: &str = "whisper-small";
+pub const DEFAULT_LOCAL_MODEL: &str = "whisper-base";
 
 /// Settings for dictating prompts into the agent panel with the microphone.
 ///
@@ -372,7 +372,7 @@ pub struct VoiceInputLocalSettingsContent {
     /// Which model to run. Built-in ids are listed by the microphone menu; any
     /// other value is passed to the engine unchanged.
     ///
-    /// Default: whisper-small
+    /// Default: whisper-base
     pub model: Option<String>,
     /// Path to an existing model file or directory. When set it is used as-is,
     /// bypassing the built-in catalog and its download step, so any compatible

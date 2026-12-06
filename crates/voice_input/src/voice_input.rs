@@ -64,8 +64,8 @@ pub fn model_is_downloaded(settings: &VoiceInputSettings, model: &LocalModelDef)
 }
 
 pub use wav::{
-    TARGET_SAMPLE_RATE, encode_wav, live_split_point, split_and_encode, split_mono_and_encode,
-    to_transcription_wav, wav_duration,
+    TARGET_SAMPLE_RATE, encode_live_chunk, encode_wav, live_split_point, split_and_encode,
+    split_mono_and_encode, to_transcription_wav, wav_duration,
 };
 
 /// Registers voice input settings with the settings store.

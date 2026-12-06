@@ -146,7 +146,11 @@ impl CloudParams {
             endpoint,
             model: local.model().to_string(),
             api_key: None,
-            language: content.language().map(str::to_string),
+            // Unlike the hosted providers, whisper's own server accepts
+            // `language=auto` explicitly, and omitting the field made it guess
+            // wrong (English for Russian audio). So send `auto` rather than
+            // dropping the field when no language is configured.
+            language: Some(content.language().unwrap_or("auto").to_string()),
             prompt: None,
             temperature: None,
             supports_provider_routing: false,
@@ -694,6 +698,27 @@ mod tests {
         assert!(body.contains("filename=\"audio.wav\""));
         assert!(body.contains("RIFF"));
         assert!(body.trim_end().ends_with(&format!("--{boundary}--")));
+    }
+
+    #[test]
+    fn local_server_asks_for_auto_language_explicitly() {
+        let content = crate::VoiceInputSettingsContent {
+            local: Some(crate::VoiceInputLocalSettingsContent {
+                engine: Some(crate::VoiceInputLocalEngine::Server),
+                endpoint: Some("http://127.0.0.1:18081/v1".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let params = CloudParams::from_local(&VoiceInputSettings::from_content(content))
+            .expect("endpoint is set");
+        // Omitting the field made whisper-server guess wrong; `auto` is the
+        // explicit "detect it" value and must reach the request.
+        assert_eq!(params.language.as_deref(), Some("auto"));
+        assert!(params
+            .form_fields(None)
+            .iter()
+            .any(|(field, value)| *field == "language" && value == "auto"));
     }
 
     #[test]

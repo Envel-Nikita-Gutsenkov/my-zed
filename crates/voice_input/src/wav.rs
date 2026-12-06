@@ -83,11 +83,40 @@ pub fn wav_duration(wav: &[u8]) -> Duration {
     Duration::from_secs_f64(samples as f64 / TARGET_SAMPLE_RATE as f64)
 }
 
+/// Shortest slice worth sending to the model.
+///
+/// Whisper needs roughly half a second of speech to say anything reliable; on
+/// less than that it fills the gap with invented words.
+const MIN_LIVE_SPEECH: Duration = Duration::from_millis(700);
+
 /// Converts captured mono samples into a 16 kHz 16-bit PCM WAV file.
 pub fn to_transcription_wav(samples: &[f32], channels: usize, sample_rate: u32) -> Vec<u8> {
     let mono = downmix_to_mono(samples, channels);
     let resampled = resample_linear(&mono, sample_rate, TARGET_SAMPLE_RATE);
     encode_wav(&resampled, TARGET_SAMPLE_RATE)
+}
+
+/// Encodes one live-dictation slice for transcription, trimming dead air.
+///
+/// Live slices are cut on the quietest frame available rather than on a real
+/// pause, and everything after the last spoken word is silence. Whisper fills
+/// such silence with invented phrases ("Спасибо за просмотр", subtitle
+/// credits), which read as the transcription being wrong, so a slice that holds
+/// no speech at all yields no request.
+pub fn encode_live_chunk(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    silence_threshold: f32,
+) -> Option<Vec<u8>> {
+    let mono = downmix_to_mono(samples, channels);
+    let resampled = resample_linear(&mono, sample_rate, TARGET_SAMPLE_RATE);
+    let trimmed = trim_silence(&resampled, silence_threshold);
+    let minimum = (MIN_LIVE_SPEECH.as_secs_f64() * TARGET_SAMPLE_RATE as f64) as usize;
+    if trimmed.len() < minimum {
+        return None;
+    }
+    Some(encode_wav(trimmed, TARGET_SAMPLE_RATE))
 }
 
 /// Converts captured audio into one or more self-contained 16 kHz mono WAV
@@ -124,6 +153,12 @@ const SILENCE_PADDING_SAMPLES: usize = 1_600; // 100 ms at 16 kHz
 const LIVE_SPLIT_SEARCH: Duration = Duration::from_millis(1_500);
 const LIVE_SPLIT_TAIL: Duration = Duration::from_millis(500);
 
+/// Continuous speech longer than this is cut anyway.
+///
+/// A speaker who never pauses would otherwise postpone live text forever, so
+/// the split falls back to a hard cut once this much audio has queued up.
+const LIVE_MAX_PENDING: Duration = Duration::from_secs(20);
+
 /// Chooses how many samples of `pending` (mono, already resampled to 16 kHz)
 /// can be sent for live transcription now.
 ///
@@ -139,26 +174,34 @@ pub fn live_split_point(pending: &[f32], sample_rate: u32, silence_threshold: f3
     let end = pending.len() - tail;
     let search = (LIVE_SPLIT_SEARCH.as_millis() as usize * samples_per_ms).min(end);
     let frame = (10 * samples_per_ms).max(1);
-    let mut best = end;
-    let mut best_energy = f32::INFINITY;
+    let mut best = None;
+    // Frame levels are mean amplitudes so they are comparable with
+    // `silence_threshold`, which is a per-sample amplitude everywhere else in
+    // this module. Summing a frame instead made every frame look loud and turned
+    // each split into a hard cut through whatever was being said.
+    let mut best_level = f32::INFINITY;
     let mut offset = end - search;
     while offset + frame <= end {
-        let energy: f32 = pending[offset..offset + frame]
+        let level: f32 = pending[offset..offset + frame]
             .iter()
             .map(|sample| sample.abs())
-            .sum();
-        if energy < best_energy {
-            best_energy = energy;
-            best = offset + frame;
+            .sum::<f32>()
+            / frame as f32;
+        if level < best_level {
+            best_level = level;
+            best = Some(offset + frame);
         }
         offset += frame;
     }
 
-    // A pause shorter than a quiet frame still beats cutting through speech.
-    if best_energy > silence_threshold && end > 0 {
-        return end;
+    if best_level < silence_threshold {
+        return best.unwrap_or(end);
     }
-    best
+
+    // No pause in reach: only cut through speech once waiting would starve the
+    // live transcript, and let the caller keep accumulating until then.
+    let max_pending = LIVE_MAX_PENDING.as_millis() as usize * samples_per_ms;
+    if end >= max_pending { end } else { 0 }
 }
 
 /// Range of `pcm` that contains speech, with a little padding. The end points
@@ -280,6 +323,60 @@ mod tests {
         let split = live_split_point(&pcm, TARGET_SAMPLE_RATE, 0.02);
         assert!(split > rate * 6, "split {split} should pass the pause");
         assert!(split < pcm.len(), "split must keep the tail");
+    }
+
+    #[test]
+    fn live_split_waits_instead_of_cutting_continuous_speech() {
+        let pcm = loud_signal(TARGET_SAMPLE_RATE as usize * 10);
+        assert_eq!(live_split_point(&pcm, TARGET_SAMPLE_RATE, 0.02), 0);
+    }
+
+    #[test]
+    fn live_split_forces_a_cut_on_long_unbroken_speech() {
+        let rate = TARGET_SAMPLE_RATE as usize;
+        let pcm = loud_signal(rate * 25);
+        let split = live_split_point(&pcm, TARGET_SAMPLE_RATE, 0.02);
+        assert_eq!(split, rate * 25 - rate / 2, "a long take must still produce text");
+    }
+
+    #[test]
+    fn live_split_uses_a_quiet_frame_below_the_threshold() {
+        let rate = TARGET_SAMPLE_RATE as usize;
+        let mut pcm = loud_signal(rate * 8);
+        // Low-level noise (mean 0.005) around 7 s, well under the 0.02 threshold.
+        for (index, sample) in pcm[rate * 68 / 10..rate * 72 / 10].iter_mut().enumerate() {
+            *sample = if index % 2 == 0 { 0.005 } else { -0.005 };
+        }
+        let split = live_split_point(&pcm, TARGET_SAMPLE_RATE, 0.02);
+        let end = pcm.len() - rate / 2;
+        assert!(split < end, "split {split} should land on the quiet frame, not at {end}");
+        assert!(split >= rate * 68 / 10, "split {split} should not cut before the quiet frame");
+    }
+
+    #[test]
+    fn live_chunk_of_silence_is_dropped() {
+        let samples = vec![0.0; TARGET_SAMPLE_RATE as usize * 3];
+        assert!(encode_live_chunk(&samples, 1, TARGET_SAMPLE_RATE, 0.02).is_none());
+    }
+
+    #[test]
+    fn live_chunk_is_trimmed_to_speech() {
+        let rate = TARGET_SAMPLE_RATE as usize;
+        let mut samples = vec![0.0; rate * 3];
+        samples[rate..rate * 2].copy_from_slice(&loud_signal(rate));
+        let wav = encode_live_chunk(&samples, 1, TARGET_SAMPLE_RATE, 0.02)
+            .expect("speech should produce a request");
+        // 1 s of speech plus 100 ms padding on both sides.
+        assert!(wav_duration(&wav) < Duration::from_millis(1_300));
+    }
+
+    #[test]
+    fn live_chunk_of_a_breath_is_dropped() {
+        let rate = TARGET_SAMPLE_RATE as usize;
+        let mut samples = vec![0.0; rate * 2];
+        // 300 ms blip: audible, but too short to transcribe reliably.
+        samples[rate / 2..rate / 2 + rate * 3 / 10].copy_from_slice(&loud_signal(rate * 3 / 10));
+        assert!(encode_live_chunk(&samples, 1, TARGET_SAMPLE_RATE, 0.02).is_none());
     }
 
     #[test]

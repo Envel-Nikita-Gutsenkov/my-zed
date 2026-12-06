@@ -4,6 +4,27 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.49
+
+### Agent
+
+- Dictation no longer cuts speech on loudness inside a word. Live splitting
+  compared a summed frame level against a per-sample threshold, so every frame
+  looked loud and the take was always cut at a fixed offset mid-word; the live
+  transcript is now assembled from real pauses, with a hard cut only after 20 s
+  of unbroken speech.
+- Dead air is no longer sent to the recognizer. A live chunk is trimmed to speech
+  and dropped when it holds less than ~0.7 s of it, which stops the recognizer
+  from inventing words ("Спасибо.", subtitle credits) out of silence.
+- Non-speech tokens (music, noise, breathing) are suppressed for the local
+  engines, both `whisper-server` and `whisper-cli`.
+- An explicit `voice_input.language` is now always forwarded to the recognizer.
+  Previously a value of `auto` was stripped before the request, so no language
+  reached the server and an English-biased detection could turn Russian speech
+  into English text; `auto` is passed through explicitly now.
+- The default local model is now `whisper-base` instead of `whisper-small`, which
+  measured slower and no more accurate on a CPU-only machine.
+
 ## 1.31.0-my.48
 
 ### Agent
@@ -28,7 +49,11 @@ upstream Zed. It is not a chronological log: the fork ships as a single version.
   tell up front whether a model runs well on this device.
 - The default local model is now `whisper-small` instead of
   `whisper-large-v3-turbo`, which measured at only ~2× realtime on a CPU-only
-  machine (a one-minute take took ~33 s).
+  machine (a one-minute take took ~33 s). Superseded by `whisper-base` in
+  `my.49`.
+- The token usage page now sums every row into the summary cards. Previously the
+  totals were computed from the 200 rows that fit in the table, so totals for a
+  chat or project were under-reported once there were more rows than that.
 
 ## 1.31.0-my.47
 

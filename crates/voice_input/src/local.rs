@@ -490,6 +490,9 @@ async fn ensure_whisper_server(
         // repetition loops, exactly like the one-shot CLI path.
         .arg("-mc")
         .arg("0")
+        // Without this the model emits subtitle credits and "thanks for
+        // watching" on quiet slices, which then appear in the composer.
+        .arg("-sns")
         .arg("-t")
         .arg(threads.unwrap_or_else(default_threads).to_string());
     command
@@ -584,6 +587,9 @@ async fn request_whisper_server(
     push_form_field(&mut body, boundary, "response_format", "json");
     push_form_field(&mut body, boundary, "language", language);
     push_form_field(&mut body, boundary, "temperature", "0");
+    // Subtitle credits, "Спасибо за просмотр" and other non-speech tokens are
+    // invented on quiet slices; they are pure noise in a dictated prompt.
+    push_form_field(&mut body, boundary, "suppress_nst", "true");
     if let Some(context) = prompt_context.filter(|context| !context.trim().is_empty()) {
         push_form_field(&mut body, boundary, "prompt", context);
     }
@@ -664,6 +670,7 @@ async fn run_whisper_cpp(
         // invented subtitle credits.
         .arg("-mc")
         .arg("0")
+        .arg("-sns")
         .arg("-np")
         .arg("-nt");
     if let Some(threads) = threads {

@@ -805,7 +805,28 @@ impl ThreadView {
                     continue;
                 }
                 let end = cursor + split;
-                let wav = voice_input::to_transcription_wav(&samples[cursor..end], 1, sample_rate);
+                // Dead air is dropped here instead of being sent: whisper fills a
+                // silent slice with invented phrases that land in the composer.
+                let Some(wav) = voice_input::encode_live_chunk(
+                    &samples[cursor..end],
+                    1,
+                    sample_rate,
+                    silence_threshold,
+                ) else {
+                    // Still move the cursor past it, or the same silence is
+                    // re-examined on every poll.
+                    this.update_in(cx, |this, _window, cx| {
+                        if this.voice_generation == generation
+                            && this.voice_input.is_recording()
+                            && this.voice_live.cursor == cursor
+                        {
+                            this.voice_live.cursor = end;
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                    continue;
+                };
                 let chunk_audio = voice_input::wav_duration(&wav);
                 let model_label = voice_engine_label(&content);
                 let prompt_context = (context_chars > 0)
