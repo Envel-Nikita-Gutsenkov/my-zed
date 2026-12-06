@@ -715,10 +715,12 @@ mod tests {
         // Omitting the field made whisper-server guess wrong; `auto` is the
         // explicit "detect it" value and must reach the request.
         assert_eq!(params.language.as_deref(), Some("auto"));
-        assert!(params
-            .form_fields(None)
-            .iter()
-            .any(|(field, value)| *field == "language" && value == "auto"));
+        assert!(
+            params
+                .form_fields(None)
+                .iter()
+                .any(|(field, value)| *field == "language" && value == "auto")
+        );
     }
 
     #[test]

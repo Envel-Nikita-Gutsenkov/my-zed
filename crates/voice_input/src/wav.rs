@@ -336,7 +336,11 @@ mod tests {
         let rate = TARGET_SAMPLE_RATE as usize;
         let pcm = loud_signal(rate * 25);
         let split = live_split_point(&pcm, TARGET_SAMPLE_RATE, 0.02);
-        assert_eq!(split, rate * 25 - rate / 2, "a long take must still produce text");
+        assert_eq!(
+            split,
+            rate * 25 - rate / 2,
+            "a long take must still produce text"
+        );
     }
 
     #[test]
@@ -349,8 +353,14 @@ mod tests {
         }
         let split = live_split_point(&pcm, TARGET_SAMPLE_RATE, 0.02);
         let end = pcm.len() - rate / 2;
-        assert!(split < end, "split {split} should land on the quiet frame, not at {end}");
-        assert!(split >= rate * 68 / 10, "split {split} should not cut before the quiet frame");
+        assert!(
+            split < end,
+            "split {split} should land on the quiet frame, not at {end}"
+        );
+        assert!(
+            split >= rate * 68 / 10,
+            "split {split} should not cut before the quiet frame"
+        );
     }
 
     #[test]
