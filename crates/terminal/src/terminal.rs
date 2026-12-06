@@ -63,15 +63,15 @@ use crate::alacritty::current_child_signal_mask;
 use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
     AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, OutputParser, PtySender, RegexSearches,
-    append_text_to_term, apply_config, clear_saved_screen, content_text, cursor_blinking,
-    cursor_line, display_offset, display_only_term_config, find_from_terminal_point,
-    full_content_range, history_size, last_non_empty_lines, make_content, new_term, open_pty,
-    palette_color, pty_options, pty_term_config, renderable_cells, resize, screen_lines,
-    scroll_display, scroll_to_point, search_matches, selection_text, set_default_cursor_style,
-    set_selection as set_term_selection, shrink_to_used, spawn_event_loop,
-    toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
-    update_selection_to_vi_cursor, update_vi_cursor_for_scroll, used_lines, vi_goto_point,
-    vi_motion,
+    append_text_to_term, apply_config, clear_saved_screen, columns, content_text, cursor_blinking,
+    cursor_line, display_offset, display_only_term_config, dropped_history_rows_text,
+    find_from_terminal_point, full_content_range, history_size, last_non_empty_lines, make_content,
+    new_term, open_pty, palette_color, pty_options, pty_term_config, renderable_cells, resize,
+    screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
+    set_default_cursor_style, set_selection as set_term_selection, shrink_history, shrink_to_used,
+    spawn_event_loop, toggle_vi_mode as toggle_term_vi_mode, total_lines,
+    update_selection as update_term_selection, update_selection_to_vi_cursor,
+    update_vi_cursor_for_scroll, used_lines, vi_goto_point, vi_motion,
 };
 use crate::mappings::colors::to_vte_rgb;
 use crate::mappings::keys::to_esc_str;
@@ -890,13 +890,122 @@ pub const MAX_SCROLL_HISTORY_LINES: usize = 100_000;
 /// Cap the retained scrollback by an estimated byte budget as well, so the
 /// memory a terminal can hold is predictable.
 ///
-/// Task and display-only terminals (build output, agent tool calls) are created
-/// with a very large line-based allowance and can be retained for the lifetime
-/// of a long-running conversation, so they get a small budget. User terminals
-/// keep their configured line count unless it would exceed a much larger
-/// ceiling, which only guards against pathological widths.
-const BULK_TERMINAL_SCROLLBACK_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+/// Task terminals (build output, agent tool calls) are created with a very large
+/// line-based allowance and can be retained for the lifetime of a long-running
+/// conversation, so they get a bounded budget. User terminals keep their
+/// configured line count unless it would exceed a much larger ceiling, which only
+/// guards against pathological widths.
+///
+/// The budget counts the logical cells of the retained rows
+/// (`columns * size_of::<Cell>()`), not the capacity of their backing buffers, so
+/// the real allocation can be up to twice the budget right after a row buffer
+/// grows. The numbers below are picked with that in mind.
+const TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 const USER_TERMINAL_SCROLLBACK_BYTE_CEILING: usize = 256 * 1024 * 1024;
+
+/// How much of a task terminal's output the agent may read even after the
+/// display grid drops it.
+///
+/// The agent must keep seeing the output the line-based limit used to give it,
+/// so these match that limit: the text of the rows the grid could have retained
+/// (`MAX_SCROLL_HISTORY_LINES`) and an upper bound on their bytes. The text of
+/// those rows is far smaller than the rows themselves, so this stays well below
+/// the memory the display grid would have used.
+const TASK_OUTPUT_CAPTURE_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+const TASK_OUTPUT_CAPTURE_LINE_LIMIT: usize = MAX_SCROLL_HISTORY_LINES;
+/// Capture of the beginning of a task terminal's output.
+///
+/// The display grid can only retain a bounded scrollback, so it drops the oldest
+/// rows as more output arrives. Agents, however, see the output of the command
+/// they started: they need the start of it (`head` selections) plus its full
+/// content regardless of how much the display grid kept.
+///
+/// Rows are appended here exactly when the grid drops them, so the capture is a
+/// faithful prefix of the output with no gap until one of the limits is hit.
+struct OutputHeadCapture {
+    /// Rows the grid dropped, starting at the beginning of the output.
+    text: String,
+    /// Number of logical lines in `text`.
+    lines: usize,
+    /// False once a dropped row was not appended (a limit was hit, or rows were
+    /// dropped before the first capture was possible): `text` is then a prefix
+    /// with an unknown gap after it.
+    prefix_is_exact: bool,
+    /// Whether the last captured row continues into the row that follows it, so
+    /// the next batch of rows has to be appended without a newline.
+    last_row_wrapped: bool,
+}
+
+/// Rows the display grid just dropped, with the information needed to paste them
+/// into surrounding text without adding or removing line breaks.
+struct DroppedRows {
+    text: String,
+    /// Whether the last row continues into the next grid row (it was soft-wrapped).
+    last_row_wrapped: bool,
+}
+
+impl OutputHeadCapture {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            lines: 0,
+            prefix_is_exact: true,
+            last_row_wrapped: false,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        !self.prefix_is_exact
+            || self.lines >= TASK_OUTPUT_CAPTURE_LINE_LIMIT
+            || self.text.len() >= TASK_OUTPUT_CAPTURE_BYTE_LIMIT
+    }
+
+    /// Appends rows that the display grid just dropped, in output order.
+    ///
+    /// The text is kept verbatim, including any trailing spaces the command
+    /// printed, so the agent reads exactly what it would have read from a grid
+    /// that kept those rows.
+    fn append_dropped_rows(&mut self, rows: &DroppedRows) {
+        if !self.prefix_is_exact || self.is_full() {
+            return;
+        }
+
+        let rows_text = rows.text.as_str();
+        if rows_text.is_empty() {
+            self.last_row_wrapped = rows.last_row_wrapped;
+            return;
+        }
+
+        let additional_lines = rows_text.lines().count();
+        let separator = usize::from(!self.text.is_empty() && !self.last_row_wrapped);
+        let fits = self.lines + additional_lines <= TASK_OUTPUT_CAPTURE_LINE_LIMIT
+            && self.text.len() + separator + rows_text.len() <= TASK_OUTPUT_CAPTURE_BYTE_LIMIT;
+        if !fits {
+            self.prefix_is_exact = false;
+            return;
+        }
+
+        if separator == 1 {
+            self.text.push('\n');
+        }
+        self.text.push_str(rows_text);
+        self.lines += additional_lines;
+        self.last_row_wrapped = rows.last_row_wrapped;
+    }
+}
+
+/// A task terminal's output, independent of the retained display grid.
+#[derive(Clone, Debug)]
+pub struct CapturedTaskOutput {
+    /// The whole output when `truncated` is false; otherwise the captured prefix
+    /// followed by a `…` line and the tail still held by the display grid.
+    pub text: String,
+    /// Whether part of the output could not be captured at all.
+    pub truncated: bool,
+    /// Number of lines in `text`, excluding the `…` gap marker.
+    pub line_count: usize,
+}
+
 static NEXT_INIT_COMMAND_STARTUP_MARKER_ID: AtomicU64 = AtomicU64::new(1);
 
 const INIT_COMMAND_STARTUP_MARKER_PREFIX: &str = "__zed_init_command_ready_";
@@ -1039,6 +1148,8 @@ impl TerminalBuilder {
             completion_tx: None,
             term,
             term_config: config,
+            configured_scrollback_lines: scrolling_history,
+            captured_head: None,
             output_processor: None,
             output_events_tx: Some(events_tx),
             output_generation: 0,
@@ -1092,7 +1203,7 @@ impl TerminalBuilder {
             #[cfg(any(test, feature = "test-support"))]
             pty_write_log: Default::default(),
         };
-        terminal.bound_scrollback_to_byte_budget();
+        terminal.refresh_scrollback_limit();
 
         TerminalBuilder {
             terminal,
@@ -1323,13 +1434,19 @@ impl TerminalBuilder {
             };
 
             let no_task = task.is_none();
-            let terminal = Terminal {
+            let mut terminal = Terminal {
                 task,
                 terminal_type,
                 subprocess,
                 completion_tx,
                 term,
                 term_config: config,
+                configured_scrollback_lines: scrolling_history,
+                captured_head: if no_task {
+                    None
+                } else {
+                    Some(OutputHeadCapture::new())
+                },
                 output_processor: None,
                 output_events_tx: None,
                 output_generation: 0,
@@ -1395,6 +1512,8 @@ impl TerminalBuilder {
                 #[cfg(any(test, feature = "test-support"))]
                 pty_write_log: Default::default(),
             };
+
+            terminal.refresh_scrollback_limit();
 
             if !activation_script.is_empty() && no_task {
                 for activation_script in activation_script {
@@ -1535,6 +1654,14 @@ pub struct Terminal {
     completion_tx: Option<Sender<Option<ExitStatus>>>,
     term: Arc<AlacrittyTermLock>,
     term_config: AlacrittyTermConfig,
+    /// The scrollback line limit this terminal was configured with, before the
+    /// byte budget lowered it for the current width. Kept separate so narrowing
+    /// the terminal can raise the applied limit again for future output without
+    /// restoring rows the emulator already discarded.
+    configured_scrollback_lines: usize,
+    /// Present for task-backed terminals so the agent can read the start of the
+    /// output even when the display grid has dropped it.
+    captured_head: Option<OutputHeadCapture>,
     output_processor: Option<OutputParser>,
     output_events_tx: Option<futures::channel::mpsc::UnboundedSender<PtyEvent>>,
     output_generation: u64,
@@ -1707,6 +1834,14 @@ impl Terminal {
             }
             TerminalBackendEvent::Wakeup => {
                 self.detect_init_command_startup_marker();
+                if let Some(capture) = self.captured_head.as_mut() {
+                    let mut term = self.term.lock_unfair();
+                    Self::trim_task_scrollback(
+                        capture,
+                        &mut term,
+                        self.term_config.scrolling_history,
+                    );
+                }
                 cx.emit(Event::Wakeup);
 
                 if let TerminalType::Pty { info, .. } = &self.terminal_type {
@@ -1737,6 +1872,74 @@ impl Terminal {
         self.selection_phase == SelectionPhase::Selecting
     }
 
+    /// Drops the oldest rows of a task terminal's scrollback once it exceeds the
+    /// byte budget, appending them to the output capture first.
+    ///
+    /// Trimming here (after any reflow, from the same events that grow the grid)
+    /// keeps the retained rows measured at their current width and makes the
+    /// budget independent of a view being drawn.
+    fn trim_task_scrollback(
+        capture: &mut OutputHeadCapture,
+        term: &mut AlacrittyTerm,
+        configured_lines: usize,
+    ) {
+        let row_bytes = columns(term) * size_of::<AlacrittyCell>();
+        let target = (TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET / row_bytes).min(configured_lines);
+        let history = history_size(term);
+        if history >= configured_lines {
+            // The emulator hit its own line limit and already discarded rows
+            // (a single burst can be larger than one wakeup's worth of output),
+            // so the capture no longer starts at the beginning of the output.
+            capture.prefix_is_exact = false;
+        }
+        if history <= target {
+            return;
+        }
+
+        let dropped = history - target;
+        if !capture.is_full() {
+            capture.append_dropped_rows(&dropped_history_rows_text(term, dropped));
+        }
+
+        shrink_history(term, target, configured_lines);
+    }
+
+    /// The output of a task terminal, including the part the display grid dropped,
+    /// so that agents are not limited by the display scrollback.
+    pub fn captured_output(&self) -> Option<CapturedTaskOutput> {
+        let capture = self.captured_head.as_ref()?;
+        if capture.text.is_empty() {
+            return None;
+        }
+
+        let tail = content_text(&self.term.lock_unfair());
+        let tail_lines = tail.lines().count();
+        let mut text = capture.text.clone();
+        let mut line_count = capture.lines;
+        if !tail.is_empty() {
+            // Keep the captured prefix byte-for-byte contiguous with the grid
+            // unless a row was lost in between.
+            if capture.prefix_is_exact {
+                if !capture.last_row_wrapped {
+                    text.push('\n');
+                }
+            } else {
+                text.push('\n');
+                text.push('…');
+                text.push('\n');
+                line_count += 1;
+            }
+            text.push_str(&tail);
+            line_count += tail_lines;
+        }
+
+        Some(CapturedTaskOutput {
+            text,
+            truncated: !capture.prefix_is_exact,
+            line_count,
+        })
+    }
+
     fn process_terminal_event(
         &mut self,
         event: &InternalEvent,
@@ -1761,7 +1964,44 @@ impl Terminal {
                     pty_tx.resize(new_bounds);
                 }
 
-                resize(term, new_bounds);
+                // Task terminals keep the configured (large) line limit and trim
+                // their scrollback to the byte budget themselves, so that rows are
+                // captured before they are dropped; their limit does not depend on
+                // the width in the emulator. `trim_task_scrollback` runs after the
+                // reflow, so rows are measured at the width they end up occupying.
+                if let Some(capture) = self.captured_head.as_mut() {
+                    resize(term, new_bounds);
+                    // A narrowing reflow can add rows and hit the emulator's line
+                    // limit, which drops the oldest rows before the capture sees
+                    // them. Once that happens the captured prefix is no longer
+                    // contiguous, so stop claiming it is.
+                    if capture.prefix_is_exact
+                        && history_size(term) >= self.term_config.scrolling_history
+                    {
+                        capture.prefix_is_exact = false;
+                    }
+                    // Trimming runs after the reflow so the retained rows are
+                    // measured at the width they end up occupying.
+                    Self::trim_task_scrollback(capture, term, self.term_config.scrolling_history);
+                } else {
+                    // Re-derive the retained-scrollback limit from the new width. When
+                    // widening, raise it before the reflow so the wider rows are not
+                    // trimmed at the old width; when narrowing, lower it afterwards so
+                    // the reflowed rows are measured at the width they occupy.
+                    let target = self.scrollback_line_limit(new_bounds.num_columns());
+                    let raised = target > self.term_config.scrolling_history;
+                    if raised {
+                        self.term_config.scrolling_history = target;
+                        term.set_options(self.term_config.clone());
+                    }
+
+                    resize(term, new_bounds);
+
+                    if !raised && target != self.term_config.scrolling_history {
+                        self.term_config.scrolling_history = target;
+                        term.set_options(self.term_config.clone());
+                    }
+                }
                 if columns_changed {
                     self.reset_cwd_history();
                 }
@@ -2173,26 +2413,47 @@ impl Terminal {
         self.last_content.scrolled_to_bottom
     }
 
-    /// Caps this terminal's scrollback so the retained rows fit within the
-    /// applicable byte budget, then applies the new limit to the emulator,
-    /// which drops the oldest rows immediately.
-    ///
-    /// The limit is only ever lowered, so it never resurrects discarded rows.
-    fn bound_scrollback_to_byte_budget(&mut self) {
-        let is_bulk_terminal =
-            matches!(self.terminal_type, TerminalType::DisplayOnly) || self.task.is_some();
-        let budget = if is_bulk_terminal {
-            BULK_TERMINAL_SCROLLBACK_BYTE_BUDGET
+    fn scrollback_byte_budget(&self) -> usize {
+        if self.task.is_some() || matches!(self.terminal_type, TerminalType::DisplayOnly) {
+            TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET
         } else {
             USER_TERMINAL_SCROLLBACK_BYTE_CEILING
-        };
+        }
+    }
 
-        let columns = self.last_content.terminal_bounds.num_columns().max(1);
-        let row_bytes = columns.saturating_mul(size_of::<AlacrittyCell>()).max(1);
-        let max_lines = (budget / row_bytes).max(1);
+    /// Rows the emulator may retain at `columns` width without exceeding this
+    /// terminal's byte budget, capped by the configured line limit.
+    fn scrollback_line_limit(&self, columns: usize) -> usize {
+        let row_bytes = columns
+            .max(1)
+            .saturating_mul(size_of::<AlacrittyCell>())
+            .max(1);
+        let budget_lines = (self.scrollback_byte_budget() / row_bytes).max(1);
+        self.configured_scrollback_lines.min(budget_lines)
+    }
 
-        if self.term_config.scrolling_history > max_lines {
-            self.term_config.scrolling_history = max_lines;
+    /// Re-derives the retained-scrollback limit for the emulator's current width
+    /// and applies it, dropping the oldest rows if the budget shrank.
+    ///
+    /// Deriving the limit from the width (rather than only ever lowering it) keeps
+    /// memory bounded when a terminal is widened and lets narrowing raise the
+    /// limit for future output again. It must run after a resize has reflowed the
+    /// grid, otherwise rows that fit the new width would be trimmed at the old
+    /// one.
+    ///
+    /// Task terminals are skipped: they keep the configured line limit in the
+    /// emulator and enforce the byte budget in [`Terminal::trim_task_scrollback`],
+    /// which captures rows before dropping them instead of letting the emulator
+    /// discard them silently.
+    fn refresh_scrollback_limit(&mut self) {
+        if self.captured_head.is_some() {
+            return;
+        }
+        let term = self.term.lock_unfair();
+        let target = self.scrollback_line_limit(columns(&term));
+        drop(term);
+        if target != self.term_config.scrolling_history {
+            self.term_config.scrolling_history = target;
             apply_config(&self.term, &self.term_config);
         }
     }
@@ -2214,8 +2475,6 @@ impl Terminal {
         if !requires_resize {
             return;
         }
-
-        self.bound_scrollback_to_byte_budget();
 
         match self.events.back_mut() {
             Some(InternalEvent::Resize(pending_bounds)) => *pending_bounds = new_bounds,
@@ -5097,7 +5356,7 @@ mod tests {
             let row_bytes = bounds.num_columns() * size_of::<AlacrittyCell>();
             assert_eq!(
                 terminal.term_config.scrolling_history,
-                BULK_TERMINAL_SCROLLBACK_BYTE_BUDGET / row_bytes
+                (TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET / row_bytes).min(MAX_SCROLL_HISTORY_LINES)
             );
             terminal.term_config.scrolling_history
         });
@@ -5111,6 +5370,241 @@ mod tests {
         terminal.read_with(cx, |terminal, _| {
             assert!(history_size(&terminal.term.lock_unfair()) <= max_lines);
         });
+    }
+
+    /// A task terminal is created at the default size (never resized when it is
+    /// not drawn), so the budget must be enforced without awaiting a draw, and the
+    /// whole output must stay readable even after the grid evicts its oldest rows.
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_task_terminal_budget_and_captured_output(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
+        let (program, args) = ShellBuilder::new(&Shell::System, false)
+            .non_interactive()
+            .build(Some("seq 40000".to_owned()), &[]);
+        let terminal = build_test_subprocess_terminal(cx, program, args).await;
+
+        // The emulator keeps the configured line allowance; the byte budget is
+        // enforced incrementally as output arrives, not by the configured limit.
+        let (configured, target) = terminal.read_with(cx, |terminal, _| {
+            let columns = columns(&terminal.term.lock_unfair());
+            (
+                terminal.term_config.scrolling_history,
+                TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET / (columns * size_of::<AlacrittyCell>()),
+            )
+        });
+        assert_eq!(configured, MAX_SCROLL_HISTORY_LINES);
+        assert!(target < MAX_SCROLL_HISTORY_LINES);
+
+        let exit_status =
+            terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx));
+        assert_eq!(exit_status.await, Some(ExitStatus::default()));
+        cx.run_until_parked();
+
+        terminal.read_with(cx, |terminal, _| {
+            let captured = terminal
+                .captured_output()
+                .expect("task terminal records its output");
+            // The capture holds the evicted rows verbatim, so the agent still sees
+            // the output the line-based limit used to give it.
+            assert!(!captured.truncated);
+            assert!(!captured.text.contains('…'));
+            let text = captured.text.trim_end();
+            assert!(
+                text.starts_with("1\n2\n"),
+                "the head of the output must survive grid eviction"
+            );
+            assert!(
+                text.contains("19999\n20000\n20001"),
+                "the evicted middle is captured, once and in order"
+            );
+            assert!(text.ends_with("39999\n40000"));
+            assert_eq!(text.lines().count(), 40000);
+            assert!(history_size(&terminal.term.lock_unfair()) <= target);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_scrollback_limit_is_applied_to_reflowed_rows(cx: &mut TestAppContext) {
+        let narrow = TerminalBounds::new(
+            px(10.),
+            px(20.),
+            bounds(point(px(0.), px(0.)), size(px(1600.), px(160.))),
+        );
+        let wide = TerminalBounds::new(
+            px(10.),
+            px(20.),
+            bounds(point(px(0.), px(0.)), size(px(4800.), px(160.))),
+        );
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                Some(MAX_SCROLL_HISTORY_LINES),
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                narrow,
+            )
+            .subscribe(cx)
+        });
+
+        // 4,000 lines of 150 characters wrap to two rows at 80 columns but fit a
+        // single row at 240 columns, so widening should keep every line.
+        let output: String = (0..4000)
+            .map(|line| format!("line {line:04} {}\r\n", "x".repeat(140)))
+            .collect();
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(output.as_bytes(), cx)
+        });
+
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.set_size(wide);
+                terminal.sync(window, cx);
+            });
+        });
+
+        terminal.read_with(cx, |terminal, _| {
+            let content = terminal.get_content();
+            assert!(
+                content.contains("line 0000"),
+                "widening must not drop the beginning of the history: total={} history={} start={:?} limit={}",
+                terminal.total_lines(),
+                history_size(&terminal.term.lock_unfair()),
+                content.chars().take(120).collect::<String>(),
+                terminal.term_config.scrolling_history,
+            );
+            assert!(terminal.total_lines() >= 4000);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_narrowing_raises_scrollback_limit_for_future_output(cx: &mut TestAppContext) {
+        let wide = TerminalBounds::new(
+            px(10.),
+            px(20.),
+            bounds(point(px(0.), px(0.)), size(px(5000.), px(160.))),
+        );
+        let narrow = TerminalBounds::new(
+            px(10.),
+            px(20.),
+            bounds(point(px(0.), px(0.)), size(px(2000.), px(160.))),
+        );
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                Some(MAX_SCROLL_HISTORY_LINES),
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                wide,
+            )
+            .subscribe(cx)
+        });
+
+        let wide_limit =
+            terminal.read_with(cx, |terminal, _| terminal.term_config.scrolling_history);
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.set_size(narrow);
+                terminal.sync(window, cx);
+            });
+        });
+        let narrow_limit =
+            terminal.read_with(cx, |terminal, _| terminal.term_config.scrolling_history);
+        assert!(
+            narrow_limit > wide_limit,
+            "narrowing must raise the limit so future output is not trimmed to the wider width's budget"
+        );
+
+        // More lines than fit the wide width's budget but fewer than the narrow
+        // one: they must all be retained because the limit grew on narrowing.
+        let output: String = (0..wide_limit + 500)
+            .map(|line| format!("line {line:05}\r\n"))
+            .collect();
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(output.as_bytes(), cx)
+        });
+
+        terminal.read_with(cx, |terminal, _| {
+            let content = terminal.get_content();
+            assert!(content.contains("line 00000"));
+            assert!(history_size(&terminal.term.lock_unfair()) > wide_limit);
+        });
+    }
+
+    #[test]
+    fn test_task_output_capture_keeps_dropped_rows_in_order() {
+        let mut capture = OutputHeadCapture::new();
+        capture.append_dropped_rows(&DroppedRows {
+            text: "line 0\nline 1".into(),
+            last_row_wrapped: false,
+        });
+        capture.append_dropped_rows(&DroppedRows {
+            text: "line 2".into(),
+            last_row_wrapped: false,
+        });
+        assert!(capture.prefix_is_exact);
+        assert_eq!(capture.text, "line 0\nline 1\nline 2");
+        assert_eq!(capture.lines, 3);
+    }
+
+    #[test]
+    fn test_task_output_capture_joins_soft_wrapped_rows() {
+        let mut capture = OutputHeadCapture::new();
+        capture.append_dropped_rows(&DroppedRows {
+            text: "abcdef".into(),
+            last_row_wrapped: true,
+        });
+        capture.append_dropped_rows(&DroppedRows {
+            text: "ghi\nnext".into(),
+            last_row_wrapped: false,
+        });
+        assert!(capture.prefix_is_exact);
+        assert_eq!(capture.text, "abcdefghi\nnext");
+    }
+
+    #[test]
+    fn test_task_output_capture_preserves_trailing_spaces() {
+        let mut capture = OutputHeadCapture::new();
+        capture.append_dropped_rows(&DroppedRows {
+            text: "col1   col2".into(),
+            last_row_wrapped: false,
+        });
+        assert_eq!(capture.text, "col1   col2");
+    }
+
+    #[test]
+    fn test_task_output_capture_stops_at_line_limit() {
+        let mut capture = OutputHeadCapture::new();
+        let rows = (0..TASK_OUTPUT_CAPTURE_LINE_LIMIT + 10)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        capture.append_dropped_rows(&DroppedRows {
+            text: rows,
+            last_row_wrapped: false,
+        });
+        assert!(capture.is_full());
+        assert!(!capture.prefix_is_exact);
+    }
+
+    #[test]
+    fn test_task_output_capture_stops_at_byte_limit() {
+        let mut capture = OutputHeadCapture::new();
+        let large = "x".repeat(TASK_OUTPUT_CAPTURE_BYTE_LIMIT + 128);
+        capture.append_dropped_rows(&DroppedRows {
+            text: large,
+            last_row_wrapped: false,
+        });
+        assert!(capture.is_full());
+        assert!(!capture.prefix_is_exact);
+        assert!(capture.text.len() <= TASK_OUTPUT_CAPTURE_BYTE_LIMIT);
     }
 
     #[gpui::test]

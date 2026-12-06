@@ -250,6 +250,10 @@ pub(super) fn history_size(term: &AlacrittyTerm) -> usize {
     term.history_size()
 }
 
+pub(super) fn columns(term: &AlacrittyTerm) -> usize {
+    term.grid().columns()
+}
+
 pub(super) fn cursor_line(term: &AlacrittyTerm) -> i32 {
     term.grid().cursor.point.line.0
 }
@@ -991,6 +995,41 @@ pub(super) fn content_text(term: &Term<ZedListener>) -> String {
     let start = AlacPoint::new(term.topmost_line(), Column(0));
     let end = AlacPoint::new(term.bottommost_line(), term.last_column());
     term.bounds_to_string(start, end)
+}
+
+/// Rows at the top of the grid that are about to be dropped.
+pub(super) fn dropped_history_rows_text(
+    term: &Term<ZedListener>,
+    count: usize,
+) -> crate::DroppedRows {
+    if count == 0 {
+        return crate::DroppedRows {
+            text: String::new(),
+            last_row_wrapped: false,
+        };
+    }
+    let start = AlacPoint::new(term.topmost_line(), Column(0));
+    let last_row = Line(start.line.0 + count as i32 - 1);
+    let end = AlacPoint::new(last_row, term.last_column());
+    let text = term.bounds_to_string(start, end);
+    // Alacritty marks a soft-wrapped row on its last cell.
+    let last_row_wrapped = term.grid()[last_row][term.last_column()]
+        .flags
+        .contains(Flags::WRAPLINE);
+    crate::DroppedRows {
+        text,
+        last_row_wrapped,
+    }
+}
+
+/// Drops the oldest scrollback rows, keeping `target` rows, without lowering the
+/// emulator's configured growth limit.
+pub(super) fn shrink_history(term: &mut Term<ZedListener>, target: usize, max_scroll_limit: usize) {
+    term.grid_mut().update_history(target);
+    // `update_history` also lowers the growth limit. Restore it so that rows
+    // arriving later can still be captured by the caller instead of being
+    // dropped by the emulator without a trace.
+    term.grid_mut().update_history(max_scroll_limit);
 }
 
 pub(super) fn total_lines(term: &Term<ZedListener>) -> usize {

@@ -10276,8 +10276,9 @@ impl ThreadView {
                 tool_call.status(),
                 ToolCallStatus::InProgress | ToolCallStatus::Pending | ToolCallStatus::Paused
             );
-        let truncated_output =
-            output.is_some_and(|output| output.original_content_len > output.content.len());
+        let truncated_output = output.is_some_and(|output| {
+            output.truncated || output.original_content_len > output.content.len()
+        });
         let output_line_count = output.map(|output| output.content_line_count).unwrap_or(0);
 
         let command_failed = command_finished

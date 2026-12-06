@@ -508,7 +508,19 @@ pub struct TerminalOutput {
     pub exit_status: acp_v2::TerminalExitStatus,
     pub content: String,
     pub original_content_len: usize,
+    /// Whether output was dropped from the returned `content`, either by the
+    /// configured byte limit or by the display grid evicting the start of the
+    /// output.
+    pub truncated: bool,
     pub content_line_count: usize,
+}
+
+struct CollectedOutput {
+    content: String,
+    original_content_len: usize,
+    truncated: bool,
+    /// Lines of the output as collected, before the byte limit is applied.
+    line_count: usize,
 }
 
 impl Terminal {
@@ -666,13 +678,12 @@ impl Terminal {
         if let Some(output) = self.output.as_ref() {
             ProcessOutput::new(
                 output.content.clone(),
-                output.original_content_len > output.content.len(),
+                output.truncated || output.original_content_len > output.content.len(),
             )
             .exit_status(output.exit_status.clone())
         } else {
-            let (current_content, original_len) = self.truncated_output(cx);
-            let truncated = current_content.len() < original_len;
-            ProcessOutput::new(current_content, truncated)
+            let output = self.truncated_output(cx);
+            ProcessOutput::new(output.content, output.truncated)
         }
     }
 
@@ -849,22 +860,27 @@ impl Terminal {
         ended_at: Instant,
         cx: &mut Context<Self>,
     ) {
-        let (content, original_content_len) = self.truncated_output(cx);
-        let content_line_count = self.terminal.read(cx).total_lines();
+        let output = self.truncated_output(cx);
         self.output = Some(TerminalOutput {
             ended_at,
             exit_status,
-            content,
-            original_content_len,
-            content_line_count,
+            content: output.content,
+            original_content_len: output.original_content_len,
+            truncated: output.truncated,
+            content_line_count: output.line_count,
         });
         cx.notify();
     }
 
-    fn truncated_output(&self, cx: &App) -> (String, usize) {
+    fn truncated_output(&self, cx: &App) -> CollectedOutput {
         let terminal = self.terminal.read(cx);
-        let mut content = terminal.get_content();
-
+        // Task terminals capture the output the display grid drops, so prefer the
+        // capture: it contains the remaining grid rows as well, which keeps `head`
+        // selections independent of the display scrollback limit.
+        let (mut content, truncated, line_count) = match terminal.captured_output() {
+            Some(captured) => (captured.text, captured.truncated, captured.line_count),
+            None => (terminal.get_content(), false, terminal.total_lines()),
+        };
         let original_content_len = content.len();
 
         if let Some(limit) = self.output_byte_limit
@@ -877,9 +893,20 @@ impl Terminal {
             // Don't truncate mid-line, clear the remainder of the last line
             end_ix = content[..end_ix].rfind('\n').unwrap_or(end_ix);
             content.truncate(end_ix);
+            return CollectedOutput {
+                content,
+                original_content_len,
+                truncated: true,
+                line_count,
+            };
         }
 
-        (content, original_content_len)
+        CollectedOutput {
+            content,
+            original_content_len,
+            truncated,
+            line_count,
+        }
     }
 
     pub fn command(&self) -> &Entity<Markdown> {
