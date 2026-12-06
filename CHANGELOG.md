@@ -4,6 +4,22 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.50
+
+### Memory
+
+- Terminal scrollback is now capped by an estimated byte budget, not only by a
+  line count. Alacritty sizes every retained history row by the terminal's
+  column count, so the hardcoded 100 000 lines that task and display-only
+  terminals (build output, agent tool calls) were given could retain hundreds of
+  megabytes per terminal on a wide window, for as long as the terminal lives.
+  Those terminals now keep at most 32 MiB of scrollback, and regular terminals
+  keep their configured line count unless it would exceed a 256 MiB ceiling,
+  which only guards against pathological widths. The limit is recomputed on
+  resize and only ever lowered, so widening a window no longer inflates history.
+  A heap profile of a long-running session put terminal scrollback at the top of
+  leaked bytes, ahead of syntax parsing.
+
 ## 1.31.0-my.49
 
 ### Agent
