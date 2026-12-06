@@ -10322,7 +10322,11 @@ impl ThreadView {
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
-                if output_line_count + 10 > terminal::MAX_SCROLL_HISTORY_LINES {
+                if output.head_evicted {
+                    // The head capture elided the middle; the exact size is unknown.
+                    "Output exceeded the retained scrollback, the model received its beginning."
+                        .to_string()
+                } else if output_line_count + 10 > terminal::MAX_SCROLL_HISTORY_LINES {
                     format!(
                         "Output exceeded terminal max lines and was \
                          truncated, the model received the first {}.",

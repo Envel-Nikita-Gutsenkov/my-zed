@@ -20,12 +20,13 @@ upstream Zed. It is not a chronological log: the fork ships as a single version.
   window from inflating retained bytes, and trims only after a reflow to the new
   width. A resize no longer throws away output that would still fit, and
   narrowing a terminal lets later output fill the freed budget again.
-- The output the agent sees is captured independently of the display bound: rows
-  are recorded as the emulator drops them, so `head_lines`/`tail_lines` still
+- The output the agent sees is captured independently of the display bound: the
+  rows the grid drops are recorded outside it, so `head_lines`/`tail_lines` still
   address the real first/last lines of a wide terminal instead of a truncated
-  grid, and the captured text is capped at 16 MiB. When a command prints more
-  than the cap, the agent gets the head, an explicit `…` marker, and the tail,
-  with the truncation flag set.
+  grid. The capture keeps at most 10 000 lines or 256 KiB; past that the agent
+  gets the head, an explicit `…` marker and the surviving tail, with the
+  truncation flag set, and the truncation note no longer claims to show the
+  first N bytes when the output was elided in the middle.
 
 ## 1.31.0-my.49
 

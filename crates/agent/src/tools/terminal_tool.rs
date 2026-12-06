@@ -1259,11 +1259,11 @@ fn process_content(
     let interop_blocked = false;
 
     let content = format!("```\n{content}\n```");
+    // The retained content is not always a prefix: the terminal keeps the start
+    // of a long output separately from its display grid and joins the two with
+    // an ellipsis, so avoid promising the model a particular slice.
     let content = if output.truncated {
-        format!(
-            "Command output too long. The first {} bytes:\n\n{content}",
-            content.len(),
-        )
+        format!("Command output was truncated. Only part of it is shown:\n\n{content}")
     } else {
         content
     };

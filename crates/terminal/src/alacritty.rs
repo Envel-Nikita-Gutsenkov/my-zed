@@ -997,38 +997,48 @@ pub(super) fn content_text(term: &Term<ZedListener>) -> String {
     term.bounds_to_string(start, end)
 }
 
-/// Rows at the top of the grid that are about to be dropped.
-pub(super) fn dropped_history_rows_text(
-    term: &Term<ZedListener>,
-    count: usize,
-) -> crate::DroppedRows {
-    if count == 0 {
-        return crate::DroppedRows {
-            text: String::new(),
-            last_row_wrapped: false,
-        };
-    }
-    let start = AlacPoint::new(term.topmost_line(), Column(0));
-    let last_row = Line(start.line.0 + count as i32 - 1);
-    let end = AlacPoint::new(last_row, term.last_column());
-    let text = term.bounds_to_string(start, end);
-    // Alacritty marks a soft-wrapped row on its last cell.
-    let last_row_wrapped = term.grid()[last_row][term.last_column()]
-        .flags
-        .contains(Flags::WRAPLINE);
-    crate::DroppedRows {
-        text,
-        last_row_wrapped,
-    }
+/// Strips the padding `bounds_to_string` adds up to the last column.
+pub(super) fn trim_trailing_spaces(text: &str) -> String {
+    let trimmed = text
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    trimmed.trim_end().to_string()
 }
 
-/// Drops the oldest scrollback rows, keeping `target` rows, without lowering the
-/// emulator's configured growth limit.
+pub(super) fn dropped_history_rows_text(term: &Term<ZedListener>, count: usize) -> (String, bool) {
+    if count == 0 {
+        return (String::new(), false);
+    }
+    let start = AlacPoint::new(term.topmost_line(), Column(0));
+    let last_line = Line(start.line.0 + count as i32 - 1);
+    let end = AlacPoint::new(last_line, term.last_column());
+    let last_row_wrapped = term.grid()[last_line][term.last_column()]
+        .flags
+        .contains(Flags::WRAPLINE);
+    let text = term.bounds_to_string(start, end);
+    // Trim each row's padding but keep blank rows, so the capture retains the
+    // output's line structure.
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    let mut segments: Vec<&str> = text.split('\n').collect();
+    // A wrapped last row continues in the next batch, so its trailing cells are
+    // real content, not grid padding; trimming them would glue words together.
+    let trim_count = if last_row_wrapped {
+        segments.len().saturating_sub(1)
+    } else {
+        segments.len()
+    };
+    for segment in &mut segments[..trim_count] {
+        *segment = segment.trim_end();
+    }
+    (segments.join("\n"), last_row_wrapped)
+}
+
 pub(super) fn shrink_history(term: &mut Term<ZedListener>, target: usize, max_scroll_limit: usize) {
     term.grid_mut().update_history(target);
-    // `update_history` also lowers the growth limit. Restore it so that rows
-    // arriving later can still be captured by the caller instead of being
-    // dropped by the emulator without a trace.
+    // `update_history` also lowers the growth limit; restore it so later rows
+    // reach the caller for capture instead of being dropped by the emulator.
     term.grid_mut().update_history(max_scroll_limit);
 }
 
