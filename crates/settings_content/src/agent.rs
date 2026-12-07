@@ -275,6 +275,12 @@ pub struct SupervisorSettingsContent {
     ///
     /// Default: ["opencode", "commandcode"]
     pub fallback_clis: Option<Vec<String>>,
+    /// Models pinned to the top of the in-chat supervisor model menu, so they
+    /// stay one click away when the CLI reports a long model list. Each entry
+    /// matches case-insensitively as a substring of the model identifier.
+    ///
+    /// Default: ["claude", "deepseek-v4.1-flash"]
+    pub pinned_models: Option<Vec<String>>,
 }
 
 /// Fine-grained token-saving controls applied when building a model request.

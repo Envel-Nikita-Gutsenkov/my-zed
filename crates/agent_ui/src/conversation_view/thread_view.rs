@@ -7555,6 +7555,7 @@ impl ThreadView {
                     let settings_model = settings.model.clone();
                     let auto_fallback = settings.auto_fallback;
                     let fallback_clis = settings.fallback_clis.clone();
+                    let pinned_patterns = settings.pinned_models.clone();
 
                     Some(ContextMenu::build(
                         window,
@@ -7678,24 +7679,70 @@ impl ThreadView {
                                     },
                                 );
 
-                                for model_id in cached_models.iter().take(15) {
-                                    let is_selected =
-                                        current_model.as_deref() == Some(model_id.as_str());
-                                    let model_for_entry = model_id.clone();
-                                    let weak_thread_model = weak_thread.clone();
-                                    let weak_self_model = weak_self.clone();
-                                    menu = menu.toggleable_entry(
-                                        model_id.clone(),
-                                        is_selected,
-                                        IconPosition::End,
-                                        None,
-                                        move |_, cx| {
-                                            let next = model_for_entry.clone();
-                                            let _ = weak_thread_model.update(cx, |thread, cx| {
-                                                thread.set_supervisor_model(Some(next), cx);
-                                            });
-                                            let _ = weak_self_model.update(cx, |_, cx| cx.notify());
-                                        },
+                                // Pinned models come first so a long CLI model list
+                                // never hides the models the user works with daily.
+                                let is_pinned = |model_id: &str| {
+                                    let model_id = model_id.to_lowercase();
+                                    pinned_patterns
+                                        .iter()
+                                        .any(|pattern| model_id.contains(&pattern.to_lowercase()))
+                                };
+                                let pinned_models: Vec<_> = cached_models
+                                    .iter()
+                                    .filter(|model_id| is_pinned(model_id))
+                                    .cloned()
+                                    .collect();
+                                let unpinned_models: Vec<_> = cached_models
+                                    .iter()
+                                    .filter(|model_id| !is_pinned(model_id))
+                                    .cloned()
+                                    .collect();
+                                let listed_unpinned =
+                                    unpinned_models.iter().take(15).cloned().collect::<Vec<_>>();
+
+                                if !pinned_models.is_empty() {
+                                    menu = menu.separator().header("Pinned Models");
+                                    for model_id in &pinned_models {
+                                        menu = model_entry(
+                                            menu,
+                                            format!("★ {model_id}"),
+                                            model_id.clone(),
+                                            current_model.as_deref(),
+                                            &weak_thread,
+                                            &weak_self,
+                                        );
+                                    }
+                                }
+                                if !listed_unpinned.is_empty() {
+                                    if !pinned_models.is_empty() {
+                                        menu = menu.separator().header("All Models");
+                                    }
+                                    for model_id in &listed_unpinned {
+                                        menu = model_entry(
+                                            menu,
+                                            model_id.clone(),
+                                            model_id.clone(),
+                                            current_model.as_deref(),
+                                            &weak_thread,
+                                            &weak_self,
+                                        );
+                                    }
+                                }
+
+                                // Keep the active model reachable even when it falls
+                                // outside the pinned set and the first 15 entries.
+                                if let Some(current) = current_model.as_ref()
+                                    && !pinned_models.iter().any(|pinned| pinned == current)
+                                    && !listed_unpinned.iter().any(|listed| listed == current)
+                                {
+                                    menu = menu.separator();
+                                    menu = model_entry(
+                                        menu,
+                                        current.clone(),
+                                        current.clone(),
+                                        current_model.as_deref(),
+                                        &weak_thread,
+                                        &weak_self,
                                     );
                                 }
 
@@ -8274,6 +8321,28 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
             .map(|domain| SandboxRow::domain(domain.clone()))
             .collect(),
     }
+}
+
+/// Builds one `External CLI Model` menu row so the pinned and unpinned
+/// sections stay visually identical.
+fn model_entry(
+    menu: ContextMenu,
+    label: String,
+    model_id: String,
+    current_model: Option<&str>,
+    weak_thread: &WeakEntity<agent::Thread>,
+    weak_self: &WeakEntity<ThreadView>,
+) -> ContextMenu {
+    let is_selected = current_model == Some(model_id.as_str());
+    let weak_thread = weak_thread.clone();
+    let weak_self = weak_self.clone();
+    menu.toggleable_entry(label, is_selected, IconPosition::End, None, move |_, cx| {
+        let next = model_id.clone();
+        let _ = weak_thread.update(cx, |thread, cx| {
+            thread.set_supervisor_model(Some(next), cx);
+        });
+        let _ = weak_self.update(cx, |_, cx| cx.notify());
+    })
 }
 
 impl ThreadView {

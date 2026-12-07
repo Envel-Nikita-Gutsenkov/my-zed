@@ -305,6 +305,56 @@ pub struct SupervisorSettings {
     pub allow_mcp_delegation: bool,
     pub auto_fallback: bool,
     pub fallback_clis: Vec<String>,
+    pub pinned_models: Vec<String>,
+}
+
+impl SupervisorSettings {
+    /// Whether the model identifier is pinned to the in-chat quick menu.
+    /// Entries match case-insensitively as substrings so that a pinned
+    /// `claude` keeps every Claude variant of a provider one click away.
+    pub fn is_model_pinned(&self, model_id: &str) -> bool {
+        let model_id = model_id.to_lowercase();
+        self.pinned_models
+            .iter()
+            .any(|pattern| model_id.contains(&pattern.to_lowercase()))
+    }
+
+    /// Computes the next `pinned_models` list when starring or unstarring a
+    /// model. Unpinning a model matched by a broad pattern (such as `claude`)
+    /// expands that pattern into the exact ids of the models it still covers,
+    /// so unstarring one model never unstars its siblings.
+    pub fn toggled_pinned_models(
+        &self,
+        all_models: &[String],
+        model_id: &str,
+        pin: bool,
+    ) -> Vec<String> {
+        let model_lower = model_id.to_lowercase();
+        if pin {
+            let mut next = self.pinned_models.clone();
+            if !self.is_model_pinned(model_id) {
+                next.push(model_id.to_string());
+            }
+            return next;
+        }
+
+        let mut next = Vec::new();
+        for pattern in &self.pinned_models {
+            if model_lower.contains(&pattern.to_lowercase()) {
+                for model in all_models {
+                    if model != model_id
+                        && model.to_lowercase().contains(&pattern.to_lowercase())
+                        && !next.contains(model)
+                    {
+                        next.push(model.clone());
+                    }
+                }
+            } else if !next.contains(pattern) {
+                next.push(pattern.clone());
+            }
+        }
+        next
+    }
 }
 
 impl Default for SupervisorSettings {
@@ -324,6 +374,7 @@ impl Default for SupervisorSettings {
                 "commandcode".to_string(),
                 "cline".to_string(),
             ],
+            pinned_models: vec!["claude".to_string(), "deepseek-v4.1-flash".to_string()],
         }
     }
 }
@@ -1066,6 +1117,15 @@ fn compile_supervisor_settings(content: Option<SupervisorSettingsContent>) -> Su
                     .collect()
             })
             .unwrap_or(defaults.fallback_clis),
+        pinned_models: content
+            .pinned_models
+            .map(|list| {
+                list.into_iter()
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            })
+            .unwrap_or(defaults.pinned_models),
     }
 }
 
@@ -1306,6 +1366,53 @@ mod tests {
     fn test_invalid_regex_returns_none() {
         let result = CompiledRegex::new("[invalid(regex", false);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_pinned_models_match_case_insensitive_substrings() {
+        let settings = SupervisorSettings::default();
+        assert!(settings.is_model_pinned("claude-sonnet-4.5"));
+        assert!(settings.is_model_pinned("CLAUDE-OPUS"));
+        assert!(settings.is_model_pinned("deepseek-v4.1-flash"));
+        assert!(!settings.is_model_pinned("gpt-5"));
+    }
+
+    #[test]
+    fn test_unpinning_broad_pattern_keeps_siblings() {
+        let settings = SupervisorSettings::default();
+        let all_models = [
+            "claude-sonnet-4.5".to_string(),
+            "claude-opus-4".to_string(),
+            "deepseek-v4.1-flash".to_string(),
+        ];
+        let next = settings.toggled_pinned_models(&all_models, "claude-opus-4", false);
+        // The broad `claude` pattern is expanded into the exact ids it still
+        // covers, so unstarring one Claude model keeps the other pinned.
+        assert!(!next.iter().any(|pattern| pattern == "claude"));
+        assert!(next.iter().any(|pattern| pattern == "claude-sonnet-4.5"));
+        assert!(!next.iter().any(|pattern| pattern == "claude-opus-4"));
+        assert!(next.iter().any(|pattern| pattern == "deepseek-v4.1-flash"));
+    }
+
+    #[test]
+    fn test_pinning_adds_exact_id_without_duplicates() {
+        let settings = SupervisorSettings::default();
+        let all_models = ["gpt-5".to_string()];
+        let next = settings.toggled_pinned_models(&all_models, "gpt-5", true);
+        assert_eq!(
+            next.iter()
+                .filter(|pattern| pattern.as_str() == "gpt-5")
+                .count(),
+            1
+        );
+        let again = settings.toggled_pinned_models(&all_models, "gpt-5", true);
+        assert_eq!(
+            again
+                .iter()
+                .filter(|pattern| pattern.as_str() == "gpt-5")
+                .count(),
+            1
+        );
     }
 
     #[gpui::test]

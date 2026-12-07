@@ -5,7 +5,7 @@ use agent_settings::{AgentSettings, SupervisorBackend};
 use fs::Fs;
 use gpui::{ScrollHandle, prelude::*};
 use settings::{Settings as _, SupervisorSettingsContent, update_settings_file};
-use ui::{ContextMenu, DropdownMenu, DropdownStyle, SwitchField, ToggleState, prelude::*};
+use ui::{ContextMenu, DropdownMenu, DropdownStyle, SwitchField, ToggleState, Tooltip, prelude::*};
 
 use crate::SettingsWindow;
 use crate::components::{SettingsInputField, SettingsSectionHeader};
@@ -242,7 +242,7 @@ pub(crate) fn render_supervisor_settings_page(
                             h_flex()
                                 .gap_2()
                                 .child({
-                                    let models_for_menu = cached_models;
+                                    let models_for_menu = cached_models.clone();
                                     let menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
                                         menu = menu.entry(
                                             "CLI Default (authorized)",
@@ -297,6 +297,80 @@ pub(crate) fn render_supervisor_settings_page(
                                             .detach();
                                         }))
                                 }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(SettingsSectionHeader::new("Quick Pick Models"))
+                        .child(
+                            Label::new(
+                                "Starred models appear at the top of the in-chat supervisor model menu, however many models the CLI reports. Settings entries match case-insensitively as substrings of the model id.",
+                            )
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                        )
+                        .child(
+                            v_flex()
+                                .id("supervisor-quick-pick-models")
+                                .gap_1()
+                                .max_h(px(260.))
+                                .overflow_y_scroll()
+                                .children(cached_models.iter().enumerate().map(
+                                    |(index, model_id)| {
+                                        let is_pinned = settings.is_model_pinned(model_id);
+                                        let settings_for_toggle = settings.clone();
+                                        let all_models = cached_models.clone();
+                                        let model_for_toggle = model_id.clone();
+                                        h_flex()
+                                            .gap_2()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .hover(|style| {
+                                                style.bg(cx.theme().colors().element_hover)
+                                            })
+                                            .child(
+                                                IconButton::new(
+                                                    format!("supervisor-pin-model-{index}"),
+                                                    if is_pinned {
+                                                        IconName::StarFilled
+                                                    } else {
+                                                        IconName::Star
+                                                    },
+                                                )
+                                                .icon_size(IconSize::Small)
+                                                .icon_color(if is_pinned {
+                                                    Color::Accent
+                                                } else {
+                                                    Color::Muted
+                                                })
+                                                .tooltip(Tooltip::text(if is_pinned {
+                                                    "Remove from the quick picker"
+                                                } else {
+                                                    "Show in the quick picker"
+                                                }))
+                                                .on_click(move |_, _window, cx| {
+                                                    let next = settings_for_toggle
+                                                        .toggled_pinned_models(
+                                                            &all_models,
+                                                            &model_for_toggle,
+                                                            !is_pinned,
+                                                        );
+                                                    update_supervisor_settings(
+                                                        cx,
+                                                        move |supervisor| {
+                                                            supervisor.pinned_models = Some(next);
+                                                        },
+                                                    );
+                                                }),
+                                            )
+                                            .child(
+                                                Label::new(model_id.clone())
+                                                    .size(LabelSize::Small),
+                                            )
+                                    },
+                                )),
                         ),
                 )
                 .child(

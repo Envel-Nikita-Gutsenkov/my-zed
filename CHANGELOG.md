@@ -4,6 +4,18 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.53
+
+### Agent
+
+- The in-chat supervisor model menu now lists starred models first, so a CLI
+  that reports dozens of models no longer buries the ones you use. Models are
+  starred in Settings › Agent › Supervisor under "Quick Pick Models" and match
+  case-insensitively as substrings of the model id; the defaults are Claude and
+  DeepSeek Flash. The currently active model always stays reachable, and
+  unstarring one model no longer unstars its siblings when a broad pattern
+  such as `claude` matched several.
+
 ## 1.31.0-my.51
 
 ### Memory
