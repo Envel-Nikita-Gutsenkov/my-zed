@@ -2252,17 +2252,13 @@ impl ThreadView {
         }
 
         if let Some(limit) = self.token_limit(cx) {
-            let used = thread
-                .read(cx)
-                .token_usage()
-                .map(|usage| usage.used_tokens)
-                .unwrap_or(0);
+            let used = self.token_limit_used(cx);
             if used >= limit {
                 self.handle_thread_error(
                     anyhow!(
-                        "This chat reached its token limit ({} of {}). Raise the limit in the token usage tooltip or start a new chat.",
-                        used,
-                        limit
+                        "This chat reached its token limit ({} of {}). Click the token budget indicator to change the limit or start a new chat.",
+                        format_tokens(used),
+                        format_tokens(limit)
                     ),
                     cx,
                 );
@@ -7321,44 +7317,62 @@ impl ThreadView {
             .and_then(|metadata| metadata.token_limit)
     }
 
-    /// Cycles the per-chat budget through a short list of presets.
+    /// Tokens already spent in this chat against the cumulative budget.
     ///
-    /// A free-form input would be nicer, but a fixed set keeps the affordance
-    /// discoverable and one click away, which matters for something the user
-    /// changes mid-conversation.
-    fn cycle_token_limit(&mut self, cx: &mut Context<Self>) {
-        const PRESETS: [Option<u64>; 5] = [
-            None,
-            Some(100_000),
-            Some(250_000),
-            Some(500_000),
-            Some(1_000_000),
-        ];
+    /// Native threads track this exactly across requests and compaction. ACP
+    /// threads don't expose a cumulative counter, so fall back to the context
+    /// usage reported by the connection.
+    fn token_limit_used(&self, cx: &App) -> u64 {
+        if let Some(native_thread) = self.as_native_thread(cx) {
+            return native_thread.read(cx).cumulative_token_usage().total_tokens();
+        }
+        self.thread
+            .read(cx)
+            .token_usage()
+            .map_or(0, |usage| usage.used_tokens)
+    }
 
-        let Some(store) = ThreadMetadataStore::try_global(cx) else {
+    fn open_token_limit_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let current = self.token_limit(cx);
-        let next_index = PRESETS
-            .iter()
-            .position(|preset| *preset == current)
-            .map_or(1, |index| (index + 1) % PRESETS.len());
-        store.update(cx, |store, cx| {
-            store.set_token_limit(self.root_thread_id, PRESETS[next_index], cx);
+        let current_limit = self.token_limit(cx);
+        let spent_tokens = self.token_limit_used(cx);
+        let thread_id = self.root_thread_id;
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                super::token_limit_modal::TokenLimitModal::new(
+                    thread_id,
+                    current_limit,
+                    spent_tokens,
+                    window,
+                    cx,
+                )
+            });
         });
     }
 
     fn render_token_limit_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let limit = self.token_limit(cx);
+        let used = self.token_limit_used(cx);
         let label = match limit {
-            Some(limit) => format_tokens(limit),
-            None => "no limit".to_string(),
+            Some(limit) => format!("{} / {}", format_tokens(used), format_tokens(limit)),
+            None => format!("{} used", format_tokens(used)),
         };
         let tooltip = match limit {
-            Some(_) => format!(
-                "This chat stops sending requests after {label} tokens. Click for the next preset."
+            Some(limit) => format!(
+                "This chat stops sending requests once cumulative usage reaches {} tokens (spent so far: {}). Click to change the budget.",
+                format_tokens(limit),
+                format_tokens(used)
             ),
-            None => "No token budget for this chat. Click to set one.".to_string(),
+            None => format!(
+                "No token budget for this chat (spent so far: {}). Click to set one.",
+                format_tokens(used)
+            ),
         };
 
         h_flex()
@@ -7384,8 +7398,8 @@ impl ThreadView {
                     .color(Color::Muted),
             )
             .tooltip(Tooltip::text(tooltip))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.cycle_token_limit(cx);
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_token_limit_modal(window, cx);
             }))
     }
 

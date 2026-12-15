@@ -4,6 +4,22 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.55
+
+### Agent
+
+- The chat token budget is now editable. Click the token-budget indicator in the
+  chat footer to open a dialog and enter any token count (for example `500k`,
+  `1.5m`, `10b`, with spaces, `_`, or `,` separators and Cyrillic `к`/`м`/`б`
+  suffixes), raise it past the old 1M ceiling, or clear it for no limit. The old
+  presets remain as one-click buttons. Inputs above `i64::MAX` are rejected so
+  the value always round-trips through storage.
+- The indicator shows tokens spent against the budget (`500.0k / 1.00M`, or
+  `500.0k used` when unlimited), and the tooltip shows the amount already spent.
+  Native chats are now checked against their cumulative token usage instead of
+  the current context size, matching the budget's meaning, and the limit error
+  points to the budget dialog rather than the token-usage tooltip.
+
 ## 1.31.0-my.54
 
 ### Agent

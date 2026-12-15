@@ -1390,6 +1390,13 @@
     },
   },
   {
+    "context": "TokenLimitModal > Editor",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+    },
+  },
+  {
     "context": "OnboardingAiConfigurationModal",
     "use_key_equivalents": true,
     "bindings": {

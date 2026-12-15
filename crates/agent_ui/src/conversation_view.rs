@@ -115,6 +115,7 @@ mod message_queue;
 mod subagent_card;
 mod thread_search_bar;
 mod thread_view;
+mod token_limit_modal;
 pub use message_queue::*;
 pub use thread_view::*;
 
