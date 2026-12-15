@@ -4,6 +4,17 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.54
+
+### Agent
+
+- ChatGPT Subscription model discovery no longer drops newer models such as
+  GPT-6.3 Astra when the catalog request fails. Temporary Cloudflare 403
+  responses, DNS errors, timeouts, 5xx and rate limits are retried with
+  backoff, the last successful account catalog is cached on disk and used when
+  refreshing fails, malformed entries no longer discard the whole response, and
+  the built-in fallback includes the GPT-6.3, GPT-6.2 and GPT-6.1 families.
+
 ## 1.31.0-my.53
 
 ### Agent
