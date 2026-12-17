@@ -480,12 +480,12 @@ impl Conversation {
     }
 
     /// Under auto-continue ("auto mode") the agent should not stop to ask the
-    /// user to confirm routine, reversible steps. Resolve an incoming legacy
-    /// permission grant as "allow once" so the turn keeps moving instead of
-    /// waiting on a click. Only `PermissionGrant` requests are auto-resolved:
-    /// `ActionChoice` requests (for example "run sandboxed vs. run unsandboxed"
-    /// or "save vs. discard") still need an explicit pick, and generic
-    /// (non-legacy) permission requests keep their own interactive UI.
+    /// user to confirm routine, reversible steps. Resolve incoming legacy
+    /// permission requests so the turn keeps moving instead of waiting on a
+    /// click. `PermissionGrant` requests become "allow once". `ActionChoice`
+    /// requests (dirty-buffer Save/Discard, sandbox fallback, etc.) pick the
+    /// auto-action choice, preferring Save over Discard.
+    /// Generic (non-legacy) permission requests keep their own interactive UI.
     /// Hard denials never reach this point, so they remain enforced.
     fn try_auto_approve_permission(
         &mut self,
@@ -508,14 +508,23 @@ impl Conversation {
             let Some(request) = thread.read(cx).permission_request(request_id) else {
                 return false;
             };
-            if request.legacy_kind() != Some(AuthorizationKind::PermissionGrant) {
-                return false;
-            }
             let Some(options) = request.legacy_options() else {
                 return false;
             };
-            let Some(outcome) = resolve_outcome_from_selection(options, None, true) else {
-                return false;
+            let outcome = match request.legacy_kind() {
+                Some(AuthorizationKind::PermissionGrant) => {
+                    let Some(outcome) = resolve_outcome_from_selection(options, None, true) else {
+                        return false;
+                    };
+                    outcome
+                }
+                Some(AuthorizationKind::ActionChoice) => {
+                    let Some(outcome) = auto_action_choice_outcome(options) else {
+                        return false;
+                    };
+                    outcome
+                }
+                None => return false,
             };
             outcome
         };
@@ -841,6 +850,42 @@ fn permission_option_for_action(
 pub struct StateChange;
 
 impl EventEmitter<StateChange> for ConversationView {}
+
+/// Picks an option for an `ActionChoice` prompt under auto mode.
+///
+/// Dirty-buffer edit prompts offer "save" (allow once) and "discard"
+/// (reject once), so preferring `save` preserves unsaved work while letting
+/// the agent continue. Other action choices (overwrite confirmation, sandbox
+/// fallback) fall back to the first allow-style option.
+fn auto_action_choice_outcome(options: &PermissionOptions) -> Option<SelectedPermissionOutcome> {
+    let PermissionOptions::Flat(options) = options else {
+        return resolve_outcome_from_selection(options, None, true);
+    };
+
+    let option = options
+        .iter()
+        .find(|option| option.option_id.0.as_ref() == "save")
+        .or_else(|| {
+            options
+                .iter()
+                .find(|option| option.kind == acp_v2::PermissionOptionKind::AllowOnce)
+        })
+        .or_else(|| {
+            options.iter().find(|option| {
+                matches!(
+                    option.kind,
+                    acp_v2::PermissionOptionKind::AllowOnce
+                        | acp_v2::PermissionOptionKind::AllowAlways
+                )
+            })
+        })
+        .or_else(|| options.first())?;
+
+    Some(SelectedPermissionOutcome::new(
+        option.option_id.clone(),
+        option.kind.clone(),
+    ))
+}
 
 fn resolve_outcome_from_selection(
     options: &PermissionOptions,
@@ -2311,7 +2356,21 @@ impl ConversationView {
             // redraws them.
             AcpThreadEvent::SubagentAssociationUpdated => {}
             AcpThreadEvent::ToolAuthorizationRequested(_) => {
-                self.notify_with_sound("Waiting for tool confirmation", IconName::Info, window, cx);
+                let still_pending = self.as_connected().is_some_and(|connected| {
+                    connected
+                        .conversation
+                        .read(cx)
+                        .pending_permission_request_for_session(&session_id, cx)
+                        .is_some()
+                });
+                if still_pending {
+                    self.notify_with_sound(
+                        "Waiting for tool confirmation",
+                        IconName::Info,
+                        window,
+                        cx,
+                    );
+                }
             }
             AcpThreadEvent::ToolAuthorizationReceived(_) => {}
             AcpThreadEvent::ElicitationRequested(_) => {
@@ -4628,6 +4687,69 @@ pub(crate) mod tests {
     use crate::thread_metadata_store::ThreadMetadataStore;
 
     use super::*;
+
+    #[test]
+    fn test_auto_action_choice_prefers_save_for_dirty_edit() {
+        let options = PermissionOptions::Flat(vec![
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new("save"),
+                "Save",
+                acp_v2::PermissionOptionKind::AllowOnce,
+            ),
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new("discard"),
+                "Discard",
+                acp_v2::PermissionOptionKind::RejectOnce,
+            ),
+        ]);
+
+        let outcome = auto_action_choice_outcome(&options).expect("auto choice");
+        assert_eq!(outcome.option_id.0.as_ref(), "save");
+        assert_eq!(outcome.option_kind, acp_v2::PermissionOptionKind::AllowOnce);
+    }
+
+    #[test]
+    fn test_auto_action_choice_uses_allow_once_for_dirty_overwrite_and_sandbox() {
+        let overwrite = PermissionOptions::Flat(vec![
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new("discard"),
+                "Overwrite",
+                acp_v2::PermissionOptionKind::AllowOnce,
+            ),
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new("keep"),
+                "Cancel",
+                acp_v2::PermissionOptionKind::RejectOnce,
+            ),
+        ]);
+        let outcome = auto_action_choice_outcome(&overwrite).expect("auto choice");
+        assert_eq!(outcome.option_id.0.as_ref(), "discard");
+
+        let sandbox = PermissionOptions::Flat(vec![
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new("retry"),
+                "Retry",
+                acp_v2::PermissionOptionKind::RejectAlways,
+            ),
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new("allow"),
+                "Run without sandbox once",
+                acp_v2::PermissionOptionKind::AllowOnce,
+            ),
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new("allow_thread"),
+                "Run without sandbox for this thread",
+                acp_v2::PermissionOptionKind::AllowAlways,
+            ),
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new("deny"),
+                "Deny",
+                acp_v2::PermissionOptionKind::RejectOnce,
+            ),
+        ]);
+        let outcome = auto_action_choice_outcome(&sandbox).expect("auto choice");
+        assert_eq!(outcome.option_id.0.as_ref(), "allow");
+    }
 
     #[test]
     fn test_thread_error_protocol_codes_preserve_context_and_data() {

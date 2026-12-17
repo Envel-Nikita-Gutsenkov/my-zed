@@ -4,6 +4,17 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.56
+
+### Agent
+
+- Auto mode now automatically resolves legacy tool confirmation choices that
+  previously stopped the agent awaiting confirmation, including Save/Discard
+  prompts for unsaved files, overwrite confirmations, and sandbox fallback
+  choices. For unsaved-file edits it saves the user's changes and continues,
+  and the waiting-for-confirmation sound is no longer played when a request is
+  auto-approved.
+
 ## 1.31.0-my.55
 
 ### Agent
