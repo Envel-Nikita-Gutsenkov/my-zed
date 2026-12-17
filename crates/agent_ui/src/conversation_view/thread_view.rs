@@ -82,12 +82,27 @@ pub(super) fn subagent_label(thread: &AcpThread) -> SharedString {
 pub(crate) const UNSETTLED_SUBMISSION_REVEAL_DELAY: Duration = Duration::from_secs(1);
 
 fn is_auto_retryable_thread_error(error: &ThreadError) -> bool {
-    matches!(
-        error,
+    match error {
         ThreadError::StreamError { .. }
-            | ThreadError::RateLimitExceeded { .. }
-            | ThreadError::ServerOverloaded { .. }
-    )
+        | ThreadError::RateLimitExceeded { .. }
+        | ThreadError::ServerOverloaded { .. } => true,
+        ThreadError::Other { message, .. } => {
+            let message = message.to_lowercase();
+            [
+                "unable to connect",
+                "connection",
+                "network",
+                "timed out",
+                "timeout",
+                "econn",
+                "fetch failed",
+                "error sending request",
+            ]
+            .iter()
+            .any(|needle| message.contains(needle))
+        }
+        _ => false,
+    }
 }
 
 fn auto_retry_delay(attempt: u32) -> Duration {
@@ -16238,6 +16253,15 @@ mod tests {
             }
         ));
         assert!(!is_auto_retryable_thread_error(&ThreadError::Refusal));
+        assert!(is_auto_retryable_thread_error(&ThreadError::Other {
+            message: "Unable to connect. Is the computer able to access the url?"
+                .into(),
+            acp_error_code: None,
+        }));
+        assert!(!is_auto_retryable_thread_error(&ThreadError::Other {
+            message: "Unsupported content block".into(),
+            acp_error_code: None,
+        }));
 
         let delays: Vec<u64> = (1..=6)
             .map(|attempt| auto_retry_delay(attempt).as_secs())
