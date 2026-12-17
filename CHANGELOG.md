@@ -4,6 +4,16 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.59
+
+### Agent
+
+- Auto mode no longer leaves queued messages stranded after a turn ends. They
+  now drain after completed turns, error, refusal and token-limit stops,
+  restored recovery or persisted queues, and while a prompt's contents are
+  still loading when a failure arrives. Manual stops and Auto mode off still
+  pause the queue.
+
 ## 1.31.0-my.57
 
 ### Agent

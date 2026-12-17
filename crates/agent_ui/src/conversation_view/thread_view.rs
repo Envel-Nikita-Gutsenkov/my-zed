@@ -128,12 +128,12 @@ pub(super) struct ThreadRecovery {
     pub title: Option<SharedString>,
     pub submissions: Vec<SavedSubmission>,
     pub draft: Vec<acp_v2::ContentBlock>,
-    queued: Vec<QueuedMessageRecovery>,
+    pub(super) queued: Vec<QueuedMessageRecovery>,
 }
 
-struct QueuedMessageRecovery {
-    content: Vec<acp_v2::ContentBlock>,
-    tracked_buffers: Vec<Entity<Buffer>>,
+pub(super) struct QueuedMessageRecovery {
+    pub(super) content: Vec<acp_v2::ContentBlock>,
+    pub(super) tracked_buffers: Vec<Entity<Buffer>>,
 }
 
 pub(super) struct SavedSubmission {
@@ -1080,7 +1080,13 @@ impl ThreadView {
                 cx,
             );
         }
-        self.message_queue.pause();
+        if self.auto_continue_enabled(cx) {
+            cx.defer_in(window, |this, window, cx| {
+                this.maybe_auto_drain_queue(true, window, cx);
+            });
+        } else {
+            self.message_queue.pause();
+        }
     }
 
     pub(crate) fn new(
@@ -2511,9 +2517,12 @@ impl ThreadView {
         let model_id = self.current_model_id(cx);
         let mode_id = self.current_mode_id(cx);
         let guard = cx.new(|_| ());
-        cx.observe_release(&guard, |this, _guard, cx| {
+        cx.observe_release_in(&guard, window, |this, _guard, window, cx| {
             this.is_loading_contents = false;
             cx.notify();
+            cx.defer_in(window, |this, window, cx| {
+                this.maybe_auto_drain_queue(false, window, cx);
+            });
         })
         .detach();
 
@@ -2626,7 +2635,7 @@ impl ThreadView {
                     side = side
                 );
             }
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 // Cancellation can return control to the UI before this response settles.
                 if this.current_submission != Some(submission_id)
                     || generation
@@ -2644,18 +2653,22 @@ impl ThreadView {
                     }
                     Ok(Some(SubmissionResponse::Accepted(_))) => {}
                     Ok(None) => {}
-                    Err(error) => this.handle_thread_error(error, cx),
+                    Err(error) => {
+                        this.handle_thread_error(error, cx);
+                        this.maybe_auto_drain_queue(true, window, cx);
+                    }
                 }
             })?;
             anyhow::Ok(())
         });
 
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Err(err) = task.await {
-                this.update(cx, |this, cx| {
+                this.update_in(cx, |this, window, cx| {
                     this.handle_thread_error(err, cx);
+                    this.maybe_auto_drain_queue(false, window, cx);
                 })
-                .ok();
+                .log_err();
             }
         })
         .detach();
@@ -3242,7 +3255,11 @@ impl ThreadView {
                     this.add_to_queue(content, Vec::new(), window, cx);
                 }
                 if !this.message_queue.is_empty() {
-                    this.message_queue.pause();
+                    if this.auto_continue_enabled(cx) {
+                        this.maybe_auto_drain_queue(true, window, cx);
+                    } else {
+                        this.message_queue.pause();
+                    }
                 }
             })?;
             Ok(())
@@ -3311,6 +3328,47 @@ impl ThreadView {
             return false;
         }
         true
+    }
+
+    /// In Auto mode, sends the next queued message once the thread is idle.
+    /// Used at every point where a turn can end or a paused queue can become
+    /// stale, so queued messages do not stay stranded until the next event.
+    pub(super) fn maybe_auto_drain_queue(
+        &mut self,
+        resume_paused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.auto_continue_enabled(cx) {
+            return false;
+        }
+        if self.message_queue.is_empty() {
+            return false;
+        }
+        let thread = self.thread.read(cx);
+        if thread.foreground_activity() != ForegroundActivity::Idle
+            || thread.status() == ThreadStatus::Generating
+        {
+            return false;
+        }
+        if self
+            .thread_error
+            .as_ref()
+            .is_some_and(is_auto_retryable_thread_error)
+        {
+            return false;
+        }
+        if resume_paused {
+            self.message_queue.resume_if_paused();
+        }
+        if self.is_loading_contents {
+            return false;
+        }
+        let is_first_editor_focused = self
+            .message_queue
+            .first()
+            .is_some_and(|entry| entry.editor.focus_handle(cx).is_focused(window));
+        self.send_queued_message_after_generation_stopped(is_first_editor_focused, window, cx)
     }
 
     pub fn send_queued_message_after_generation_stopped(
@@ -7390,7 +7448,7 @@ impl ThreadView {
             })
     }
 
-    fn auto_continue_enabled(&self, cx: &App) -> bool {
+    pub(super) fn auto_continue_enabled(&self, cx: &App) -> bool {
         ThreadMetadataStore::try_global(cx).is_some_and(|store| {
             store
                 .read(cx)
