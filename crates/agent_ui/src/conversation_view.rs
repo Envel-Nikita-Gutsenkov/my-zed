@@ -2507,7 +2507,10 @@ impl ConversationView {
                 if *stop_reason == Some(acp_v2::StopReason::EndTurn)
                     && let Some(active) = self.thread_view(&session_id)
                 {
-                    active.update(cx, |active, _cx| active.message_queue.resume_if_paused());
+                    active.update(cx, |active, _cx| {
+                        active.reset_auto_retry();
+                        active.message_queue.resume_if_paused();
+                    });
                 }
 
                 let sent_queued_message = self.send_queued_after_confirmed_idle(window, cx);

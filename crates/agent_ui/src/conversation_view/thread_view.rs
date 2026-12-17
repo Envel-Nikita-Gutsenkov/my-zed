@@ -81,6 +81,21 @@ pub(super) fn subagent_label(thread: &AcpThread) -> SharedString {
 /// only appears for submissions that stay unsettled long enough to be worth reporting.
 pub(crate) const UNSETTLED_SUBMISSION_REVEAL_DELAY: Duration = Duration::from_secs(1);
 
+fn is_auto_retryable_thread_error(error: &ThreadError) -> bool {
+    matches!(
+        error,
+        ThreadError::StreamError { .. }
+            | ThreadError::RateLimitExceeded { .. }
+            | ThreadError::ServerOverloaded { .. }
+    )
+}
+
+fn auto_retry_delay(attempt: u32) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(4);
+    let seconds = 5u64.saturating_mul(1u64 << exponent).min(60);
+    Duration::from_secs(seconds)
+}
+
 const DATA_RETENTION_LEARN_MORE_URL: &str = "https://support.claude.com/en/articles/15425996-data-retention-practices-for-mythos-class-models";
 const DELEGATE_EXTERNAL_AGENT_TOOL_NAME: &str = "delegate_external_agent";
 
@@ -797,6 +812,8 @@ pub struct ThreadView {
     pub resumed_without_history: bool,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
     pub _cancel_task: Option<Task<()>>,
+    auto_retry_attempt: u32,
+    _auto_retry_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
     _draft_resolve_task: Option<Task<()>>,
     _sandbox_status_refresh_task: Option<Task<()>>,
@@ -1353,6 +1370,8 @@ impl ThreadView {
             new_server_version_available: None,
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
+            auto_retry_attempt: 0,
+            _auto_retry_task: None,
             _save_task: None,
             _draft_resolve_task: None,
             _sandbox_status_refresh_task: None,
@@ -1763,6 +1782,7 @@ impl ThreadView {
     }
 
     fn initialize_turn(&mut self, cx: &mut Context<Self>) -> usize {
+        self.reset_auto_retry();
         self.turn_fields.turn_generation += 1;
         let generation = self.turn_fields.turn_generation;
         self.turn_fields.turn_started_at = Some(Instant::now());
@@ -2493,6 +2513,7 @@ impl ThreadView {
                 thread.read_with(cx, |thread, _| thread.uses_reported_activity())?;
             let generation = this.update(cx, |this, cx| {
                 this.clear_external_source_prompt_warning(cx);
+                this.reset_auto_retry();
                 this.thread_error.take();
                 (!uses_reported_activity).then(|| this.start_turn(cx))
             })?;
@@ -2685,8 +2706,58 @@ impl ThreadView {
     ) {
         let error = error.into();
         self.emit_thread_error_telemetry(&error, cx);
+        let retryable = is_auto_retryable_thread_error(&error);
         self.thread_error = Some(error);
+        if retryable {
+            self.schedule_auto_retry(cx);
+        } else {
+            self.reset_auto_retry();
+        }
         cx.notify();
+    }
+
+    fn schedule_auto_retry(&mut self, cx: &mut Context<Self>) {
+        let Some(error) = self.thread_error.as_ref() else {
+            self.reset_auto_retry();
+            return;
+        };
+        if !is_auto_retryable_thread_error(error) || !self.auto_continue_enabled(cx) {
+            self.reset_auto_retry();
+            return;
+        }
+
+        self.auto_retry_attempt = self.auto_retry_attempt.saturating_add(1);
+        let attempt = self.auto_retry_attempt;
+        let delay = auto_retry_delay(attempt);
+        log::info!(
+            "Auto mode: retrying interrupted request in {delay:?} (attempt {attempt})"
+        );
+        self._auto_retry_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| {
+                if !this.auto_continue_enabled(cx) {
+                    return;
+                }
+                let retryable = this
+                    .thread_error
+                    .as_ref()
+                    .is_some_and(is_auto_retryable_thread_error);
+                if !retryable
+                    || matches!(this.thread.read(cx).status(), ThreadStatus::Generating)
+                    || !this.thread.read(cx).can_retry(cx)
+                {
+                    return;
+                }
+                this.message_queue.resume_if_paused();
+                this.retry_generation(cx);
+            })
+            .log_err();
+        }));
+    }
+
+    pub(super) fn reset_auto_retry(&mut self) {
+        self.auto_retry_attempt = 0;
+        self._auto_retry_task = None;
     }
 
     fn emit_thread_error_telemetry(&self, error: &ThreadError, cx: &mut Context<Self>) {
@@ -2798,6 +2869,7 @@ impl ThreadView {
     }
 
     pub fn cancel_generation(&mut self, cx: &mut Context<Self>) {
+        self.reset_auto_retry();
         self.thread_retry_status.take();
         self.thread_error.take();
         self.message_queue.pause();
@@ -4046,6 +4118,7 @@ impl ThreadView {
     // thread stuff
 
     pub fn clear_thread_error(&mut self, cx: &mut Context<Self>) {
+        self.reset_auto_retry();
         self.thread_error = None;
         self.thread_error_markdown = None;
         self.token_limit_callout_dismissed = true;
@@ -7837,6 +7910,9 @@ impl ThreadView {
                     store.update(cx, |store, cx| {
                         store.set_auto_continue(thread_id, enabled, cx);
                     });
+                }
+                if !enabled {
+                    this.reset_auto_retry();
                 }
                 cx.notify();
             }))
@@ -16140,6 +16216,34 @@ mod tests {
     use util::path;
     use util::paths::PathStyle;
     use workspace::MultiWorkspace;
+
+    #[test]
+    fn test_auto_retry_classification_and_backoff() {
+        assert!(is_auto_retryable_thread_error(&ThreadError::StreamError {
+            provider: "OpenCode".into(),
+        }));
+        assert!(is_auto_retryable_thread_error(
+            &ThreadError::RateLimitExceeded {
+                provider: "OpenCode".into(),
+            }
+        ));
+        assert!(is_auto_retryable_thread_error(
+            &ThreadError::ServerOverloaded {
+                provider: "OpenCode".into(),
+            }
+        ));
+        assert!(!is_auto_retryable_thread_error(
+            &ThreadError::AuthenticationFailed {
+                provider: "OpenCode".into(),
+            }
+        ));
+        assert!(!is_auto_retryable_thread_error(&ThreadError::Refusal));
+
+        let delays: Vec<u64> = (1..=6)
+            .map(|attempt| auto_retry_delay(attempt).as_secs())
+            .collect();
+        assert_eq!(delays, vec![5, 10, 20, 40, 60, 60]);
+    }
 
     #[test]
     fn test_reported_activity_completion_status() {

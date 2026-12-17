@@ -4,6 +4,16 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.57
+
+### Agent
+
+- Auto mode now automatically retries requests interrupted by transient provider
+  errors (stream/connection errors, rate limits, and server overloads) with
+  exponential backoff instead of stopping and waiting for a manual Retry. The
+  retry state resets when a turn completes, the user sends a new message,
+  cancels generation, dismisses the error, or turns Auto mode off.
+
 ## 1.31.0-my.56
 
 ### Agent
