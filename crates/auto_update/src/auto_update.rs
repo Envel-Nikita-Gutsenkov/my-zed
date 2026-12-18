@@ -1315,19 +1315,28 @@ async fn install_release_linux(
     let app_folder_name = format!("zed{}.app", suffix);
 
     let from = extracted.join(&app_folder_name);
-    let mut to = home_dir.join(".local");
+    anyhow::ensure!(
+        from.is_dir(),
+        "update archive does not contain the {:?} directory",
+        from
+    );
 
-    let expected_suffix = format!("{}/libexec/zed-editor", app_folder_name);
-
-    if let Some(prefix) = running_app_path
-        .to_str()
-        .and_then(|str| str.strip_suffix(&expected_suffix))
-    {
-        to = PathBuf::from(prefix);
+    let app_dir = linux_install_app_dir(&running_app_path, &home_dir, &app_folder_name);
+    if let Some(parent) = app_dir.parent() {
+        fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("failed to create directory {:?}", parent))?;
     }
 
+    let mut from_contents = from.into_os_string();
+    from_contents.push("/");
+    let mut to_dir = app_dir.clone().into_os_string();
+    to_dir.push("/");
+
     let mut cmd = new_command("rsync");
-    cmd.args(["-av", "--delete"]).arg(&from).arg(&to);
+    cmd.args(["-av", "--delete"])
+        .arg(&from_contents)
+        .arg(&to_dir);
     let output = cmd
         .output()
         .await
@@ -1336,12 +1345,26 @@ async fn install_release_linux(
     anyhow::ensure!(
         output.status.success(),
         "failed to copy Zed update from {:?} to {:?}: {:?}",
-        from,
-        to,
+        from_contents,
+        to_dir,
         String::from_utf8_lossy(&output.stderr)
     );
 
-    Ok(Some(to.join(expected_suffix)))
+    Ok(Some(app_dir.join("libexec").join("zed-editor")))
+}
+
+fn linux_install_app_dir(
+    running_app_path: &Path,
+    home_dir: &Path,
+    app_folder_name: &str,
+) -> PathBuf {
+    running_app_path
+        .parent()
+        .filter(|libexec_dir| libexec_dir.file_name() == Some(OsStr::new("libexec")))
+        .and_then(Path::parent)
+        .filter(|app_dir| app_dir.extension() == Some(OsStr::new("app")))
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home_dir.join(".local").join(app_folder_name))
 }
 
 async fn install_release_macos(
@@ -2150,5 +2173,61 @@ mod tests {
         assert_eq!(manifest.assets.len(), 1);
         assert_eq!(manifest.assets[0].platform, "linux-x86_64");
         assert_eq!(manifest.assets[0].filename, "zed-linux-x86_64.tar.gz");
+    }
+
+    #[test]
+    fn test_linux_install_app_dir_preserves_installed_app_name() {
+        let home_dir = Path::new("/home/user");
+
+        assert_eq!(
+            linux_install_app_dir(
+                Path::new("/home/user/.local/my-zed.app/libexec/zed-editor"),
+                home_dir,
+                "zed.app"
+            ),
+            PathBuf::from("/home/user/.local/my-zed.app")
+        );
+        assert_eq!(
+            linux_install_app_dir(
+                Path::new("/home/user/.local/zed.app/libexec/zed-editor"),
+                home_dir,
+                "zed.app"
+            ),
+            PathBuf::from("/home/user/.local/zed.app")
+        );
+        assert_eq!(
+            linux_install_app_dir(
+                Path::new("/opt/my-zed/my-zed.app/libexec/zed-editor"),
+                home_dir,
+                "zed.app"
+            ),
+            PathBuf::from("/opt/my-zed/my-zed.app")
+        );
+        assert_eq!(
+            linux_install_app_dir(
+                Path::new("/home/user/.local/zed-preview.app/libexec/zed-editor"),
+                home_dir,
+                "zed-preview.app"
+            ),
+            PathBuf::from("/home/user/.local/zed-preview.app")
+        );
+    }
+
+    #[test]
+    fn test_linux_install_app_dir_falls_back_to_local_install() {
+        let home_dir = Path::new("/home/user");
+
+        assert_eq!(
+            linux_install_app_dir(Path::new("/somewhere/else/zed-editor"), home_dir, "zed.app"),
+            PathBuf::from("/home/user/.local/zed.app")
+        );
+        assert_eq!(
+            linux_install_app_dir(
+                Path::new("/home/user/.local/my-zed.app/bin/zed"),
+                home_dir,
+                "zed.app"
+            ),
+            PathBuf::from("/home/user/.local/zed.app")
+        );
     }
 }

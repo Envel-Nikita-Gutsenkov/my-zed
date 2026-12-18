@@ -2178,6 +2178,67 @@ pub(crate) async fn restorable_workspace_locations(
     }
 }
 
+const MAX_SYMLINK_HOPS: usize = 16;
+
+/// Like `std::fs::create_dir_all`, but follows symlinks to directories whose
+/// target does not exist yet. `create_dir_all` fails with `AlreadyExists` on a
+/// dangling directory symlink because the symlink itself exists while `is_dir`
+/// reports false, which used to prevent Zed from starting up at all when data
+/// directories were linked across `XDG_DATA_HOME` locations.
+fn create_dir_all_resolving_symlinks(path: &Path) -> io::Result<()> {
+    match std::fs::create_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            create_dir_all_following_symlinks(path, 0)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn create_dir_all_following_symlinks(path: &Path, depth: usize) -> io::Result<()> {
+    if depth > MAX_SYMLINK_HOPS {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "too many levels of symbolic links",
+        ));
+    }
+
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        if matches!(component, std::path::Component::CurDir) {
+            continue;
+        }
+        create_directory_resolving_symlink(&prefix, depth)?;
+    }
+    Ok(())
+}
+
+fn create_directory_resolving_symlink(path: &Path, depth: usize) -> io::Result<()> {
+    match std::fs::create_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = std::fs::symlink_metadata(path)?;
+            if !metadata.file_type().is_symlink() {
+                return Err(error);
+            }
+
+            let target = std::fs::read_link(path)?;
+            let target = if target.is_absolute() {
+                target
+            } else {
+                match path.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent.join(target),
+                    _ => target,
+                }
+            };
+            create_dir_all_following_symlinks(&target, depth + 1)?;
+            if path.is_dir() { Ok(()) } else { Err(error) }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn init_paths() -> HashMap<io::ErrorKind, Vec<&'static Path>> {
     [
         paths::config_dir(),
@@ -2191,7 +2252,7 @@ fn init_paths() -> HashMap<io::ErrorKind, Vec<&'static Path>> {
     ]
     .into_iter()
     .fold(HashMap::default(), |mut errors, path| {
-        if let Err(e) = std::fs::create_dir_all(path) {
+        if let Err(e) = create_dir_all_resolving_symlinks(path) {
             errors.entry(e.kind()).or_insert_with(Vec::new).push(path);
         }
         errors
@@ -2591,5 +2652,115 @@ fn check_for_conpty_dll() {
         }
     } else {
         log::warn!("Failed to load conpty.dll. Terminal will work with reduced functionality.");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        os::unix::fs::symlink,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use super::*;
+
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let unique = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before unix epoch")
+                .as_nanos();
+            let path =
+                env::temp_dir().join(format!("zed-{name}-{}-{nanos}-{unique}", process::id()));
+            std::fs::create_dir_all(&path).expect("failed to create test directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).expect("failed to remove test directory");
+        }
+    }
+
+    #[test]
+    fn create_dir_all_resolving_symlinks_creates_nested_directories() {
+        let root = TestDir::new("nested");
+        let path = root.0.join("a").join("b").join("c");
+
+        create_dir_all_resolving_symlinks(&path).expect("nested directories should be created");
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn create_dir_all_resolving_symlinks_follows_dangling_absolute_symlink() {
+        let root = TestDir::new("abs-symlink");
+        let data_dir = root.0.join("data");
+        std::fs::create_dir_all(&data_dir).expect("failed to create data directory");
+        let link = data_dir.join("extensions");
+        let target = root.0.join("shared").join("extensions");
+        symlink(&target, &link).expect("failed to create symlink");
+
+        create_dir_all_resolving_symlinks(&link)
+            .expect("dangling symlink target should be created");
+        assert!(target.is_dir());
+        assert!(link.is_dir());
+    }
+
+    #[test]
+    fn create_dir_all_resolving_symlinks_follows_dangling_relative_symlink() {
+        let root = TestDir::new("rel-symlink");
+        let data_dir = root.0.join("data");
+        std::fs::create_dir_all(&data_dir).expect("failed to create data directory");
+        let link = data_dir.join("languages");
+        let target = root.0.join("shared").join("languages");
+        symlink("../shared/languages", &link).expect("failed to create symlink");
+
+        create_dir_all_resolving_symlinks(&link)
+            .expect("dangling symlink target should be created");
+        assert!(target.is_dir());
+        assert!(link.is_dir());
+    }
+
+    #[test]
+    fn create_dir_all_resolving_symlinks_accepts_symlink_to_existing_directory() {
+        let root = TestDir::new("existing-symlink");
+        let target = root.0.join("target");
+        std::fs::create_dir_all(&target).expect("failed to create target directory");
+        let link = root.0.join("link");
+        symlink(&target, &link).expect("failed to create symlink");
+
+        create_dir_all_resolving_symlinks(&link).expect("valid directory symlink should work");
+        assert!(link.is_dir());
+    }
+
+    #[test]
+    fn create_dir_all_resolving_symlinks_rejects_regular_file() {
+        let root = TestDir::new("file");
+        let file = root.0.join("not-a-directory");
+        std::fs::write(&file, "content").expect("failed to write test file");
+
+        let error = create_dir_all_resolving_symlinks(&file)
+            .expect_err("a regular file should not be treated as a directory");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn create_dir_all_resolving_symlinks_rejects_symlink_loop() {
+        let root = TestDir::new("symlink-loop");
+        let first = root.0.join("first");
+        let second = root.0.join("second");
+        symlink(&second, &first).expect("failed to create first symlink");
+        symlink(&first, &second).expect("failed to create second symlink");
+
+        let error = create_dir_all_resolving_symlinks(&first)
+            .expect_err("a symlink loop should fail instead of recursing forever");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     }
 }

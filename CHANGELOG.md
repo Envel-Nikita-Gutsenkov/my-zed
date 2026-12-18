@@ -4,6 +4,18 @@
 based on upstream Zed `1.31.0`. This file describes how the fork differs from
 upstream Zed. It is not a chronological log: the fork ships as a single version.
 
+## 1.31.0-my.60
+
+### Linux
+
+- Zed now starts when a data directory (extensions, languages, debug adapters,
+  external agents or prompts) is a symlink whose target is missing. The target
+  directory is recreated instead of aborting startup with
+  `entity already exists when creating directory`.
+- Linux auto-updates now install into the `.app` directory the running binary
+  came from, so a fork installed at `~/.local/my-zed.app` updates in place
+  instead of being copied to `~/.local/my-/zed.app` and `~/.local/zed.app`.
+
 ## 1.31.0-my.59
 
 ### Agent
