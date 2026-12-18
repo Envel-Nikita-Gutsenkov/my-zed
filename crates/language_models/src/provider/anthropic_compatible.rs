@@ -20,6 +20,7 @@ use crate::provider::api_compatible::{
     ApiCompatibleProviderConfigurationView, ApiCompatibleProviderSettings,
     ApiCompatibleProviderState,
 };
+use crate::provider::command_code;
 
 pub use settings::AnthropicCompatibleAvailableModel as AvailableModel;
 pub use settings::AnthropicCompatibleModelCapabilities as ModelCapabilities;
@@ -268,6 +269,7 @@ impl AnthropicCompatibleLanguageModelProvider {
         &self,
         config: &anthropic::Model,
         request: anthropic::Request,
+        session_id: String,
         cx: &AsyncApp,
     ) -> BoxFuture<
         'static,
@@ -297,6 +299,12 @@ impl AnthropicCompatibleLanguageModelProvider {
                 });
             };
 
+            let http_client = command_code::http_client_for_session(
+                http_client,
+                provider_name.0.as_str(),
+                &api_url,
+                &session_id,
+            );
             let request = anthropic::stream_completion(
                 http_client.as_ref(),
                 &api_url,
@@ -399,6 +407,7 @@ impl LanguageModelClient for AnthropicCompatibleLanguageModelProvider {
         let request_limiter = self.request_limiters.for_model(&model.id);
         let has_tools = !request.tools.is_empty();
         let request_id = config.request_id(has_tools).to_string();
+        let session_id = command_code::session_id_for_request(&request);
         let mut request = match into_anthropic(
             request,
             request_id,
@@ -415,7 +424,7 @@ impl LanguageModelClient for AnthropicCompatibleLanguageModelProvider {
         if !config.supports_speed {
             request.speed = None;
         }
-        let completion_request = self.stream_anthropic_request(&config, request, cx);
+        let completion_request = self.stream_anthropic_request(&config, request, session_id, cx);
         let provider_name = self.name.clone();
         let provider_id = self.id.clone();
         let executor = cx.background_executor().clone();

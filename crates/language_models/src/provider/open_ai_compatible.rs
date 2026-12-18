@@ -32,6 +32,7 @@ use crate::provider::api_compatible::{
     ApiCompatibleProviderConfigurationView, ApiCompatibleProviderSettings,
     ApiCompatibleProviderState,
 };
+use crate::provider::command_code;
 use crate::provider::open_ai::{OpenAiResponseEventMapper, into_open_ai, into_open_ai_response};
 pub use settings::OpenAiCompatibleAvailableModel as AvailableModel;
 pub use settings::OpenAiCompatibleModelCapabilities as ModelCapabilities;
@@ -265,6 +266,7 @@ impl OpenAiCompatibleLanguageModelProvider {
         &self,
         request_limiter: &RateLimiter,
         request: open_ai::Request,
+        session_id: String,
         cx: &AsyncApp,
     ) -> BoxFuture<
         'static,
@@ -288,6 +290,12 @@ impl OpenAiCompatibleLanguageModelProvider {
         });
 
         let provider = self.name.clone();
+        let http_client = command_code::http_client_for_session(
+            http_client,
+            provider.0.as_str(),
+            &api_url,
+            &session_id,
+        );
         let future = request_limiter.stream(async move {
             let Some(api_key) = api_key else {
                 return Err(LanguageModelCompletionError::NoApiKey { provider });
@@ -311,6 +319,7 @@ impl OpenAiCompatibleLanguageModelProvider {
         &self,
         request_limiter: &RateLimiter,
         request: ResponseRequest,
+        session_id: String,
         cx: &AsyncApp,
     ) -> BoxFuture<
         'static,
@@ -333,6 +342,12 @@ impl OpenAiCompatibleLanguageModelProvider {
         });
 
         let provider = self.name.clone();
+        let http_client = command_code::http_client_for_session(
+            http_client,
+            provider.0.as_str(),
+            &api_url,
+            &session_id,
+        );
         let future = request_limiter.stream(async move {
             let Some(api_key) = api_key else {
                 return Err(LanguageModelCompletionError::NoApiKey { provider });
@@ -439,6 +454,7 @@ impl LanguageModelClient for OpenAiCompatibleLanguageModelProvider {
         // `speed` can leak in from a parent thread's model; this provider never
         // supports fast mode, and arbitrary compatible endpoints reject `service_tier`.
         request.speed = None;
+        let session_id = command_code::session_id_for_request(&request);
 
         if config.capabilities.chat_completions {
             let reasoning_effort = chat_completion_reasoning_effort(&request, &config);
@@ -460,7 +476,8 @@ impl LanguageModelClient for OpenAiCompatibleLanguageModelProvider {
                 Err(error) => return async move { Err(error.into()) }.boxed(),
             };
             request.reasoning_effort = off_reasoning_effort;
-            let completions = self.stream_chat_completion(&request_limiter, request, cx);
+            let completions =
+                self.stream_chat_completion(&request_limiter, request, session_id, cx);
             let executor = cx.background_executor().clone();
             async move {
                 let mapper = ChatCompletionEventMapper::new();
@@ -485,7 +502,7 @@ impl LanguageModelClient for OpenAiCompatibleLanguageModelProvider {
                 Ok(request) => request,
                 Err(error) => return async move { Err(error.into()) }.boxed(),
             };
-            let completions = self.stream_response(&request_limiter, request, cx);
+            let completions = self.stream_response(&request_limiter, request, session_id, cx);
             let compaction_state_owner = self.id.clone();
             let executor = cx.background_executor().clone();
             async move {
