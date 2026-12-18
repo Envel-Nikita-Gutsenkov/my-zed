@@ -44,11 +44,21 @@ pub struct OpenAiCompatibleSettings {
     pub available_models: Vec<AvailableModel>,
     pub custom_headers: CustomHeaders,
     pub discover_models: bool,
+    pub api_key: Option<String>,
+    pub api_key_env: Option<String>,
 }
 
 impl ApiCompatibleProviderSettings for OpenAiCompatibleSettings {
     fn api_url(&self) -> &str {
         &self.api_url
+    }
+
+    fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
+    fn api_key_env_var_name(&self) -> Option<&str> {
+        self.api_key_env.as_deref()
     }
 }
 

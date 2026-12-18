@@ -12,6 +12,16 @@ use ui_input::InputField;
 
 pub trait ApiCompatibleProviderSettings: Clone + Default + PartialEq + 'static {
     fn api_url(&self) -> &str;
+
+    /// API key literal from settings, used when the environment variable is not set.
+    fn api_key(&self) -> Option<&str> {
+        None
+    }
+
+    /// Overrides the `{PROVIDER_ID}_API_KEY` environment variable name.
+    fn api_key_env_var_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 pub struct ApiCompatibleProviderState<S: ApiCompatibleProviderSettings> {
@@ -28,8 +38,6 @@ impl<S: ApiCompatibleProviderSettings> ApiCompatibleProviderState<S> {
         resolve_settings: for<'a> fn(&'a str, &'a App) -> Option<&'a S>,
         cx: &mut App,
     ) -> Entity<Self> {
-        let api_key_env_var_name: SharedString =
-            format!("{}_API_KEY", id).to_case(Case::UpperSnake).into();
         cx.new(|cx| {
             cx.observe_global::<SettingsStore>(move |this: &mut Self, cx| {
                 let Some(settings) = resolve_settings(&this.id, cx).cloned() else {
@@ -40,12 +48,13 @@ impl<S: ApiCompatibleProviderSettings> ApiCompatibleProviderState<S> {
             .detach();
 
             let settings = resolve_settings(&id, cx).cloned().unwrap_or_default();
+            let api_key_state = ApiKeyState::new(
+                SharedString::new(settings.api_url()),
+                api_key_env_var(&id, &settings),
+            );
             Self {
                 id,
-                api_key_state: ApiKeyState::new(
-                    SharedString::new(settings.api_url()),
-                    EnvVar::new(api_key_env_var_name),
-                ),
+                api_key_state,
                 settings,
                 credentials_provider,
             }
@@ -83,16 +92,49 @@ impl<S: ApiCompatibleProviderSettings> ApiCompatibleProviderState<S> {
 
     pub fn update_settings(&mut self, settings: S, cx: &mut Context<Self>) {
         if self.settings != settings {
+            let api_key_source_changed = self.settings.api_key() != settings.api_key()
+                || self.settings.api_key_env_var_name() != settings.api_key_env_var_name();
             let api_url = SharedString::new(settings.api_url());
             self.api_key_state.handle_url_change(
-                api_url,
+                api_url.clone(),
                 |this| &mut this.api_key_state,
                 self.credentials_provider.clone(),
                 cx,
             );
+            if api_key_source_changed {
+                self.api_key_state
+                    .set_env_var(api_key_env_var(&self.id, &settings));
+                // Reloading a dropped key-load task still completes; the key is only
+                // consulted by the next request.
+                self.api_key_state
+                    .load_if_needed(
+                        api_url,
+                        |this| &mut this.api_key_state,
+                        self.credentials_provider.clone(),
+                        cx,
+                    )
+                    .detach();
+            }
             self.settings = settings;
             cx.notify();
         }
+    }
+}
+
+/// Resolves the environment variable that backs a provider's API key, preferring the
+/// key configured directly in settings over the one in the process environment.
+fn api_key_env_var<S: ApiCompatibleProviderSettings>(id: &str, settings: &S) -> EnvVar {
+    let name: SharedString = settings
+        .api_key_env_var_name()
+        .filter(|name| !name.is_empty())
+        .map(SharedString::new)
+        .unwrap_or_else(|| format!("{}_API_KEY", id).to_case(Case::UpperSnake).into());
+    match settings.api_key().filter(|key| !key.is_empty()) {
+        Some(key) => EnvVar {
+            name,
+            value: Some(key.to_string()),
+        },
+        None => EnvVar::new(name),
     }
 }
 

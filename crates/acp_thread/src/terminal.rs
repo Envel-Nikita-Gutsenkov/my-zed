@@ -21,6 +21,58 @@ use std::{
 use task::Shell;
 use util::get_default_system_shell_preferring_bash;
 
+/// Hard cap for cached terminal output when the caller did not request a byte
+/// limit (e.g. `head_lines`/`tail_lines` selection). Finished commands stay in
+/// the conversation for the lifetime of the thread; retaining the full task
+/// grid budget for each one grows into gigabytes.
+pub(super) const MAX_RETAINED_OUTPUT_BYTES: usize = 1024 * 1024;
+const OUTPUT_ELISION_MARKER: &str = "\n…\n";
+
+/// Keeps the beginning and end of an oversized output, eliding the middle, so
+/// head/tail line selection and the UI keep useful content within the cap.
+fn truncate_preserving_edges(content: &str, max_bytes: usize) -> String {
+    if content.len() <= max_bytes {
+        return content.to_string();
+    }
+    if max_bytes <= OUTPUT_ELISION_MARKER.len() + 2 {
+        let mut end = max_bytes.min(content.len());
+        while end > 0 && !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        return content[..end].to_string();
+    }
+
+    let budget = max_bytes - OUTPUT_ELISION_MARKER.len();
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+
+    let mut head_end = head_budget.min(content.len());
+    while head_end > 0 && !content.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    if let Some(newline) = content[..head_end].rfind('\n') {
+        head_end = newline;
+    }
+
+    let mut tail_start = content.len().saturating_sub(tail_budget);
+    while tail_start < content.len() && !content.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if let Some(newline) = content[tail_start..].find('\n') {
+        let after_newline = tail_start + newline + 1;
+        if after_newline < content.len() {
+            tail_start = after_newline;
+        }
+    }
+
+    let mut result =
+        String::with_capacity(head_end + OUTPUT_ELISION_MARKER.len() + content.len() - tail_start);
+    result.push_str(&content[..head_end]);
+    result.push_str(OUTPUT_ELISION_MARKER);
+    result.push_str(&content[tail_start..]);
+    result
+}
+
 /// Request to run a terminal command inside an OS-level sandbox.
 ///
 /// Passed to [`super::AcpThread::create_terminal`]. The actual sandboxing
@@ -567,9 +619,15 @@ impl Terminal {
                         .signal(exit_status.and_then(|status| status.1));
 
                     this.update(cx, |this, cx| {
+                        // Shrink the retained grid before snapshotting so the cached
+                        // output and the grid both stay bounded for finished commands.
+                        this.terminal.update(cx, |terminal, _cx| {
+                            terminal.shrink_finished_scrollback();
+                            terminal.release_pty_resources();
+                        });
                         this.cache_output(exit_status.clone(), Instant::now(), cx);
                         this.terminal.update(cx, |terminal, _cx| {
-                            terminal.release_pty_resources();
+                            terminal.release_output_capture();
                         });
                         // Free the sandbox (and its network proxy) as soon as
                         // the command finishes, rather than holding it until
@@ -653,6 +711,20 @@ impl Terminal {
         });
     }
 
+    /// Releases resources when the provider drops this terminal. Display-only
+    /// terminals have no process to kill, but may still retain a parse buffer
+    /// and a full-size scrollback grid.
+    pub fn release(&mut self, cx: &mut App) {
+        if self.is_process_backed() {
+            self.kill(cx);
+            return;
+        }
+        self.terminal.update(cx, |terminal, _cx| {
+            terminal.shrink_finished_scrollback();
+            terminal.finish_display_output();
+        });
+    }
+
     /// Marks this terminal as stopped by user action and then kills it.
     /// This should be called when the user explicitly clicks a Stop button.
     pub fn stop_by_user(&mut self, cx: &mut App) {
@@ -709,8 +781,10 @@ impl Terminal {
         if std::mem::replace(&mut state.legacy_exited, true) || self.output.is_some() {
             return;
         }
-        self.terminal
-            .update(cx, |terminal, _| terminal.shrink_to_used());
+        self.terminal.update(cx, |terminal, _| {
+            terminal.shrink_finished_scrollback();
+            terminal.finish_display_output();
+        });
         self.cache_output(Self::exit_status_from_v1(exit_status), Instant::now(), cx);
     }
 
@@ -839,8 +913,10 @@ impl Terminal {
                     .output
                     .as_ref()
                     .map_or_else(Instant::now, |output| output.ended_at);
-                self.terminal
-                    .update(cx, |terminal, _| terminal.shrink_to_used());
+                self.terminal.update(cx, |terminal, _| {
+                    terminal.shrink_finished_scrollback();
+                    terminal.finish_display_output();
+                });
                 self.cache_output(status, ended_at, cx);
             }
         }
@@ -885,16 +961,22 @@ impl Terminal {
         };
         let original_content_len = content.len();
 
-        if let Some(limit) = self.output_byte_limit
-            && content.len() > limit
-        {
-            let mut end_ix = limit.min(content.len());
-            while !content.is_char_boundary(end_ix) {
-                end_ix -= 1;
+        if let Some(limit) = self.output_byte_limit {
+            if content.len() > limit {
+                let mut end_ix = limit.min(content.len());
+                while !content.is_char_boundary(end_ix) {
+                    end_ix -= 1;
+                }
+                // Don't truncate mid-line, clear the remainder of the last line
+                end_ix = content[..end_ix].rfind('\n').unwrap_or(end_ix);
+                content.truncate(end_ix);
+                truncated = true;
             }
-            // Don't truncate mid-line, clear the remainder of the last line
-            end_ix = content[..end_ix].rfind('\n').unwrap_or(end_ix);
-            content.truncate(end_ix);
+        } else if content.len() > MAX_RETAINED_OUTPUT_BYTES {
+            // Callers that bypass the byte limit (e.g. head/tail line
+            // selection) still must not pin the whole task budget for the
+            // lifetime of the thread. Keep both ends so line selection works.
+            content = truncate_preserving_edges(&content, MAX_RETAINED_OUTPUT_BYTES);
             truncated = true;
         }
 

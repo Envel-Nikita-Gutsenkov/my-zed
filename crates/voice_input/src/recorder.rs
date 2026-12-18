@@ -68,6 +68,7 @@ pub struct Recorder {
     samples: Arc<Mutex<Vec<f32>>>,
     last_loud: Arc<Mutex<Instant>>,
     peak: Arc<Mutex<f32>>,
+    stream_error: Arc<Mutex<Option<String>>>,
     threshold: f32,
     stream: cpal::Stream,
     started_at: Instant,
@@ -155,6 +156,8 @@ impl Recorder {
         let samples = Arc::new(Mutex::new(Vec::new()));
         let last_loud = Arc::new(Mutex::new(Instant::now()));
         let peak = Arc::new(Mutex::new(0.0_f32));
+        let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stream_error_for_stream = stream_error.clone();
         let channels = config.channels() as usize;
         let sample_format = config.sample_format();
 
@@ -185,7 +188,16 @@ impl Recorder {
                         samples.extend_from_slice(&mono);
                     }
                 },
-                |error| log::error!("voice input: audio capture error: {error}"),
+                move |error| {
+                    log::error!("voice input: audio capture error: {error}");
+                    // The device vanishing (a USB headset unplugged, a Bluetooth
+                    // profile switch) used to leave the recording running against
+                    // a dead stream, so the take ended with no audio and no
+                    // explanation. Keep the error so the UI can say what happened.
+                    *stream_error_for_stream
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
+                },
                 Some(Duration::from_millis(100)),
             )
             .context("failed to build the microphone input stream")?;
@@ -198,6 +210,7 @@ impl Recorder {
             samples,
             last_loud,
             peak,
+            stream_error,
             threshold: silence_threshold,
             stream,
             started_at: Instant::now(),
@@ -221,6 +234,31 @@ impl Recorder {
         self.threshold
     }
 
+    /// The loudest sample heard so far, which is `0.0` for a device that only
+    /// ever returns silence.
+    pub fn peak(&self) -> f32 {
+        *self
+            .peak
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Name of the device being recorded from, as it appeared in the system
+    /// audio device list.
+    pub fn device_name(&self) -> &str {
+        &self.name
+    }
+
+    /// The last error reported by the capture stream, if any.
+    ///
+    /// A non-empty value means the device stopped delivering audio mid-take.
+    pub fn stream_error(&self) -> Option<String> {
+        self.stream_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Whether the recording should stop automatically, per the current
     /// settings.
     pub fn auto_stop_reason(&self, content: &VoiceInputSettingsContent) -> Option<AutoStopReason> {
@@ -235,17 +273,28 @@ impl Recorder {
             name,
             samples,
             peak,
+            stream_error,
             stream,
             ..
         } = self;
         drop(stream);
 
         let peak = *peak.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stream_error = stream_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let samples = std::mem::take(
             &mut *samples
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
+        if let Some(error) = stream_error {
+            anyhow::bail!(
+                "the microphone \"{name}\" stopped working during the recording ({error}); if the \
+                 device was disconnected or switched, pick another input device and record again"
+            );
+        }
         if samples.is_empty() {
             anyhow::bail!("no audio was captured from the microphone");
         }

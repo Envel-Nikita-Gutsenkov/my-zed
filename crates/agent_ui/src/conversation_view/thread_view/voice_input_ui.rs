@@ -11,9 +11,18 @@ use gpui::AsyncWindowContext;
 const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(400);
 
 /// Minimum untranscribed audio before a live request is made. Short fragments
-/// produce poor transcripts and cost a full round-trip, so the first text
-/// appears after a few seconds of speech rather than after every word.
-const LIVE_MIN_AUDIO: Duration = Duration::from_millis(5_000);
+/// produce poor transcripts and cost a full round-trip, but waiting too long
+/// makes the feature feel broken: with five seconds as the floor, a take with
+/// no pause only showed its first words after ten seconds or more.
+const LIVE_MIN_AUDIO: Duration = Duration::from_millis(2_500);
+
+/// Consecutive live passes that may fail before the preview is reported broken.
+///
+/// A single failure is a blip, but a dead backend used to retry the same audio on
+/// every poll for the whole take: no text appeared and nothing was said about
+/// it, which read as dictation being silently broken. After this many failures
+/// the watcher stops and the take is transcribed once at the end instead.
+const LIVE_MAX_FAILURES: usize = 2;
 
 /// A live pass that hangs must not stall the watcher forever: on a machine where
 /// the chosen model is slower than real time, one pass can otherwise outlive the
@@ -114,11 +123,11 @@ pub(super) enum VoiceInputState {
 
 /// Dictation progress produced while the user is still speaking.
 ///
-/// The recorder keeps every sample, so the live pass only has to remember how
-/// many samples it has already handed to the backend (`cursor`), the transcript
-/// so far (used as prompt context), and the exact text it appended to the
-/// composer. Stopping the recording transcribes only the audio after `cursor`,
-/// so nothing is transcribed twice and nothing is dropped.
+/// The live pass is a provisional preview: it streams text into the composer so
+/// long dictations feel responsive, but its pause-based chunks can cut close to
+/// a word boundary and make the model drop or repeat the word at the seam.
+/// When recording stops the whole take is transcribed again and the preview is
+/// replaced, so the final text comes from one coherent pass over the audio.
 #[derive(Default)]
 pub(super) struct VoiceLive {
     pub cursor: usize,
@@ -137,6 +146,11 @@ pub(super) struct VoiceTake {
     /// Text this take has already appended to the composer, in order. A late
     /// correction replaces exactly this span instead of the whole editor.
     inserted: String,
+    /// Provisional live text currently in the composer that the final pass
+    /// must replace once the whole recording has been transcribed. Non-empty
+    /// until that replacement succeeds, so `inserted` stays empty while the
+    /// final chunks arrive in the background.
+    replace_inserted: String,
     /// Total audio length, for throughput stats.
     audio: Duration,
     /// When transcription started, for throughput stats.
@@ -148,6 +162,13 @@ pub(super) struct VoiceTake {
 impl VoiceInputState {
     fn is_recording(&self) -> bool {
         matches!(self, VoiceInputState::Recording { .. })
+    }
+
+    fn recorder(&self) -> Option<&voice_input::Recorder> {
+        match self {
+            VoiceInputState::Recording { recorder } => recorder.as_ref(),
+            _ => None,
+        }
     }
 
     pub(super) fn is_busy(&self) -> bool {
@@ -671,6 +692,7 @@ impl ThreadView {
                 self.voice_notice = None;
                 self.voice_live = voice_input_ui::VoiceLive::default();
                 cx.notify();
+                self.prewarm_voice_engine(cx);
                 self.spawn_auto_stop_watcher(window, cx);
                 // Live transcription always runs: the point is that the user sees
                 // words appear while speaking, not only after the take ends. The
@@ -688,6 +710,28 @@ impl ThreadView {
                 );
             }
         }
+    }
+
+    /// Starts the local model server ahead of the first live chunk, if the
+    /// local engine is in use.
+    ///
+    /// Model load dominated the time to first word on a cold server, and the
+    /// user paid it while already speaking. Warming it here gives the load the
+    /// length of the first sentence to finish.
+    fn prewarm_voice_engine(&self, cx: &mut Context<Self>) {
+        if VoiceInputSettings::get_global(cx).content().engine()
+            != voice_input::VoiceInputEngine::Local
+        {
+            return;
+        }
+        let settings = VoiceInputSettings::get_global(cx).clone();
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            if let Err(error) = voice_input::prewarm_local(&executor, &settings).await {
+                log::debug!("voice input: could not warm the local server: {error:#}");
+            }
+        })
+        .detach();
     }
 
     fn spawn_auto_stop_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -761,6 +805,10 @@ impl ThreadView {
                 None => None,
             };
 
+            // Counts consecutive failed live requests so a broken backend stops
+            // the live loop instead of retrying every poll for the whole take.
+            let mut live_failures = 0usize;
+
             loop {
                 cx.background_executor().timer(LIVE_POLL_INTERVAL).await;
 
@@ -813,8 +861,16 @@ impl ThreadView {
                     sample_rate,
                     silence_threshold,
                 ) else {
-                    // Still move the cursor past it, or the same silence is
-                    // re-examined on every poll.
+                    // Only dead air may be skipped. A quiet or short speech
+                    // fragment must stay pending: advancing the cursor past it
+                    // used to lose the start of a take with no trace.
+                    if voice_input::contains_audible_speech(
+                        &samples[cursor..end],
+                        1,
+                        sample_rate,
+                    ) {
+                        continue;
+                    }
                     this.update_in(cx, |this, _window, cx| {
                         if this.voice_generation == generation
                             && this.voice_input.is_recording()
@@ -861,9 +917,37 @@ impl ThreadView {
 
                 let Ok(text) = result else {
                     // A failed live pass is not fatal: the audio is still in the
-                    // recorder and the final transcription retries it.
+                    // recorder and the final transcription retries it. Reporting it
+                    // matters though — silently retrying the same audio for the
+                    // whole take looked like dictation had produced nothing at all.
+                    live_failures += 1;
+                    if live_failures >= LIVE_MAX_FAILURES {
+                        let reason = result
+                            .err()
+                            .map(|error| format!("{error:#}"))
+                            .unwrap_or_default();
+                        this.update_in(cx, |this, _window, cx| {
+                            if this.voice_generation == generation {
+                                this.set_voice_notice(
+                                    VoiceNotice::info(format!(
+                                        "Live preview stopped: {reason}. The recording is still running \
+                                         and will be transcribed when you stop it."
+                                    )),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                        break;
+                    }
+                    // Back off instead of hammering a backend that just failed.
+                    cx.background_executor()
+                        .timer(LIVE_POLL_INTERVAL * 4)
+                        .await;
                     continue;
                 };
+                live_failures = 0;
 
                 this.update_in(cx, |this, window, cx| {
                     if this.voice_generation != generation
@@ -920,38 +1004,40 @@ impl ThreadView {
             }
         };
 
-        // Audio already transcribed while the user was speaking is not sent
-        // again; only the tail after the live cursor becomes a final chunk.
+        // Live preview text is provisional; the final pass transcribes the
+        // whole recording from the start, so split and send all recorded audio.
         let live = std::mem::take(&mut self.voice_live);
-        let cursor = live.cursor.min(samples.len());
         // Split into independent 16 kHz WAV chunks so a single slow or failing
         // request cannot discard the whole dictation. Each chunk is transcribed
         // separately and its text is inserted as soon as it arrives.
         let chunks = voice_input::split_and_encode(
-            &samples[cursor..],
+            &samples,
             1,
             sample_rate,
             content.chunk_secs(),
             content.silence_threshold(),
         );
+        // A microphone that never rises above `silence_threshold` would be
+        // trimmed to nothing and the take lost without a trace. Send the
+        // untrimmed recording whenever it holds audible speech.
+        let chunks = if chunks.is_empty()
+            && voice_input::contains_audible_speech(&samples, 1, sample_rate)
+        {
+            vec![voice_input::to_transcription_wav(&samples, 1, sample_rate)]
+        } else {
+            chunks
+        };
         let recorded_secs = samples.len() as f64 / sample_rate as f64;
         drop(samples);
-
-        if chunks.is_empty() && live.transcript.is_empty() {
-            self.set_voice_notice(
-                VoiceNotice::info("No speech was detected in that recording"),
-                cx,
-            );
-            return;
-        }
 
         let audio = Duration::from_secs_f64(recorded_secs);
         self.last_voice_take = Some(VoiceTake {
             generation: self.voice_generation,
             chunks,
             next: 0,
-            transcript: live.transcript,
-            inserted: live.inserted,
+            transcript: String::new(),
+            inserted: String::new(),
+            replace_inserted: live.inserted,
             audio,
             started: Instant::now(),
             model_label: voice_engine_label(&content),
@@ -1065,7 +1151,10 @@ impl ThreadView {
                         let before = take.transcript.len();
                         voice_input::append_chunk(&mut take.transcript, &text);
                         let appended = take.transcript[before..].to_string();
-                        if streaming && !appended.is_empty() {
+                        // With a live preview in place, wait for the whole final
+                        // transcript and replace the preview in one step instead of
+                        // briefly showing the dictation twice.
+                        if streaming && take.replace_inserted.is_empty() && !appended.is_empty() {
                             let inserted = this
                                 .update_in(cx, |this, window, cx| {
                                     this.insert_voice_text(&appended, window, cx)
@@ -1087,6 +1176,23 @@ impl ThreadView {
                         failure = Some(error);
                         break;
                     }
+                }
+            }
+
+            if failure.is_none()
+                && !take.replace_inserted.is_empty()
+                && !take.transcript.is_empty()
+            {
+                let provisional = std::mem::take(&mut take.replace_inserted);
+                let final_text = take.transcript.clone();
+                let replaced = this
+                    .update_in(cx, |this, window, cx| {
+                        this.replace_dictated_text(&provisional, &final_text, window, cx)
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(replaced) = replaced {
+                    take.inserted = replaced;
                 }
             }
 
@@ -1161,7 +1267,11 @@ impl ThreadView {
         // get transcribed before reporting a failure: spoken text is never lost.
         // Text already inserted by a live pass or a previous attempt is skipped,
         // otherwise the same words would be written twice.
-        if !streaming && take.inserted.is_empty() && !take.transcript.is_empty() {
+        if !streaming
+            && take.replace_inserted.is_empty()
+            && take.inserted.is_empty()
+            && !take.transcript.is_empty()
+        {
             // Leave a separating space so the remainder inserted by a retry does
             // not run into the partial text, even when `trailing_space` is off.
             let add_space = trailing_space || failure.is_some();
@@ -1198,22 +1308,28 @@ impl ThreadView {
                 if streaming && trailing_space && !take.transcript.is_empty() {
                     self.insert_voice_text(" ", window, cx);
                 }
-                self.last_voice_take = None;
                 if take.transcript.is_empty() && completed > 0 {
                     // Every chunk came back empty or was filtered as a hallucination,
                     // which usually means the microphone only picked up noise.
+                    // Reported as an error, not a hint, so it cannot be missed
+                    // and the take stays retryable instead of vanishing.
+                    take.next = 0;
+                    take.transcript.clear();
+                    self.last_voice_take = Some(take);
                     self.set_voice_notice(
-                        VoiceNotice::info(
+                        VoiceNotice::error(
                             "Nothing was transcribed: the recording was silence or noise. Check \
                              the microphone in Settings → AI → Voice Input.",
-                        ),
+                        )
+                        .with_retry(),
                         cx,
                     );
                 } else {
+                    self.last_voice_take = None;
                     self.voice_notice = None;
-                }
-                if auto_submit && !take.transcript.is_empty() {
-                    self.send(window, cx);
+                    if auto_submit {
+                        self.send(window, cx);
+                    }
                 }
             }
         }
@@ -1467,15 +1583,51 @@ impl ThreadView {
                     .as_ref()
                     .map(|recorder| recorder.elapsed())
                     .unwrap_or_default();
-                (
-                    format!("Recording voice · {}", voice_language_label(&content)),
-                    format!(
-                        "{} — click the microphone or press Stop to transcribe",
-                        format_elapsed(elapsed),
-                    ),
-                    Color::Error,
-                    IconName::Mic,
-                )
+                let peak = recorder
+                    .as_ref()
+                    .map(|recorder| recorder.peak())
+                    .unwrap_or_default();
+                let device = recorder
+                    .as_ref()
+                    .map(|recorder| recorder.device_name().to_string())
+                    .unwrap_or_default();
+                let stream_error = recorder
+                    .as_ref()
+                    .and_then(|recorder| recorder.stream_error());
+
+                // A take that captured nothing used to look exactly like one that
+                // worked, and the failure only surfaced after the microphone was
+                // stopped. Saying it while the user is still speaking lets them
+                // fix the input device instead of losing the dictation.
+                if let Some(error) = stream_error {
+                    (
+                        "Microphone stopped working".to_string(),
+                        format!("{} — {error}", format_elapsed(elapsed)),
+                        Color::Error,
+                        IconName::Mic,
+                    )
+                } else if peak == 0.0 && elapsed > Duration::from_millis(1500) {
+                    (
+                        format!("No sound from \"{device}\""),
+                        format!(
+                            "{} — this device is silent; pick another input under Settings → AI → \
+                             Voice Input",
+                            format_elapsed(elapsed),
+                        ),
+                        Color::Warning,
+                        IconName::Mic,
+                    )
+                } else {
+                    (
+                        format!("Recording voice · {}", voice_language_label(&content)),
+                        format!(
+                            "{} — click the microphone or press Stop to transcribe",
+                            format_elapsed(elapsed),
+                        ),
+                        Color::Error,
+                        IconName::Mic,
+                    )
+                }
             }
             VoiceInputState::Transcribing { done, total } => (
                 "Transcribing voice".to_string(),
@@ -1484,6 +1636,16 @@ impl ThreadView {
                 IconName::Mic,
             ),
         };
+
+        let level = self
+            .voice_input
+            .recorder()
+            .map(|recorder| recorder.peak())
+            .unwrap_or_default();
+        let meter_bars = 5;
+        let lit_bars = (level * 2.0 * meter_bars as f32)
+            .ceil()
+            .min(meter_bars as f32) as usize;
 
         Some(
             h_flex()
@@ -1495,16 +1657,34 @@ impl ThreadView {
                 .items_center()
                 .rounded_sm()
                 .border_1()
-                .border_color(if color == Color::Error {
-                    cx.theme().status().error
-                } else {
-                    cx.theme().colors().border_variant
+                .border_color(match color {
+                    Color::Error => cx.theme().status().error,
+                    Color::Warning => cx.theme().status().warning,
+                    _ => cx.theme().colors().border_variant,
                 })
-                .when(color == Color::Error, |row| {
+                .when(matches!(color, Color::Error | Color::Warning), |row| {
                     row.bg(cx.theme().colors().element_selected)
                 })
                 .child(Icon::new(icon).size(IconSize::XSmall).color(color))
                 .child(Label::new(label).size(LabelSize::XSmall).color(color))
+                .when(self.voice_input.is_recording(), |row| {
+                    // The bars only ever grow for the current take, so an empty
+                    // meter is itself the signal that the microphone is dead.
+                    row.child(h_flex().gap_px().items_end().h(px(12.)).children(
+                        (0..meter_bars).map(|bar| {
+                            let height = px(3.0 + bar as f32 * 2.0);
+                            div()
+                                .w(px(3.))
+                                .h(height)
+                                .rounded_sm()
+                                .bg(if bar < lit_bars {
+                                    cx.theme().status().error
+                                } else {
+                                    cx.theme().colors().border
+                                })
+                        }),
+                    ))
+                })
                 .child(
                     div().flex_1().min_w_0().child(
                         Label::new(detail)

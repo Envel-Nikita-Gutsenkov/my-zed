@@ -997,14 +997,63 @@ pub(super) fn content_text(term: &Term<ZedListener>) -> String {
     term.bounds_to_string(start, end)
 }
 
-/// Strips the padding `bounds_to_string` adds up to the last column.
-pub(super) fn trim_trailing_spaces(text: &str) -> String {
-    let trimmed = text
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n");
-    trimmed.trim_end().to_string()
+/// Extracts at most `max_bytes` from the end of the grid without allocating
+/// the whole grid text. Trailing blank rows (screen padding) are skipped.
+/// Returns whether content was dropped to fit the budget.
+pub(super) fn content_text_tail(term: &Term<ZedListener>, max_bytes: usize) -> (String, bool) {
+    let grid = term.grid();
+    let top = grid.topmost_line().0;
+    let mut line_index = grid.bottommost_line().0;
+    let last_column = term.last_column();
+    let mut rows: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
+    let mut started = false;
+    let mut overflowed = false;
+    let mut truncated = false;
+
+    loop {
+        let line = Line(line_index);
+        let text = term.bounds_to_string(
+            AlacPoint::new(line, Column(0)),
+            AlacPoint::new(line, last_column),
+        );
+        let row = text.trim_end();
+        let separator = usize::from(!rows.is_empty());
+
+        if overflowed {
+            if !row.is_empty() {
+                truncated = true;
+                break;
+            }
+        } else if started || !row.is_empty() {
+            started = true;
+            if bytes + separator + row.len() > max_bytes {
+                if !row.is_empty() {
+                    truncated = true;
+                }
+                let remaining = max_bytes.saturating_sub(bytes + separator);
+                if remaining > 0 {
+                    let mut start = row.len() - remaining.min(row.len());
+                    while start < row.len() && !row.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    rows.push(row[start..].to_string());
+                }
+                overflowed = true;
+            } else {
+                bytes += separator + row.len();
+                rows.push(row.to_string());
+            }
+        }
+
+        if line_index <= top {
+            break;
+        }
+        line_index -= 1;
+    }
+
+    rows.reverse();
+    (rows.join("\n"), truncated)
 }
 
 pub(super) fn dropped_history_rows_text(term: &Term<ZedListener>, count: usize) -> (String, bool) {

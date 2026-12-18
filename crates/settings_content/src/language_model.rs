@@ -431,6 +431,12 @@ pub struct OpenAiCompatibleSettingsContent {
     /// capabilities as a template. Models explicitly listed in `available_models`
     /// always win over discovered ones with the same id.
     pub discover_models: Option<bool>,
+    /// API key used to authenticate with this provider. Takes precedence over the
+    /// `{PROVIDER_ID}_API_KEY` environment variable and the system keychain.
+    pub api_key: Option<String>,
+    /// Overrides the environment variable name that holds the API key. Defaults to
+    /// `{PROVIDER_ID}_API_KEY`.
+    pub api_key_env: Option<String>,
 }
 
 #[with_fallible_options]

@@ -9,6 +9,7 @@ pub mod merge_from;
 mod project;
 mod resources;
 mod serde_helper;
+mod storage;
 mod terminal;
 mod theme;
 mod title_bar;
@@ -31,6 +32,7 @@ pub use serde_helper::{
     serialize_f32_with_two_decimal_places, serialize_optional_f32_with_two_decimal_places,
 };
 use settings_json::parse_json_with_comments;
+pub use storage::*;
 pub use terminal::*;
 pub use theme::*;
 pub use title_bar::*;
@@ -224,6 +226,9 @@ pub struct SettingsContent {
 
     /// Configuration of microphone dictation for the agent panel.
     pub voice_input: Option<VoiceInputSettingsContent>,
+
+    /// Configuration for storage reporting and cleanup.
+    pub storage: Option<StorageSettingsContent>,
 
     /// Whether or not to automatically check for updates.
     ///
@@ -427,6 +432,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         instrumentation,
         resources,
         voice_input,
+        storage,
     },
     defaults: {},
 });

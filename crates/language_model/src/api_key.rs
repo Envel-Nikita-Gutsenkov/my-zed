@@ -82,6 +82,14 @@ impl ApiKeyState {
         }
     }
 
+    /// Replaces the environment variable backing this key. Any key loaded from the
+    /// previous source is discarded, so the next load uses the new value.
+    pub fn set_env_var(&mut self, env_var: EnvVar) {
+        self.env_var = env_var;
+        self.load_status = LoadStatus::NotLoaded;
+        self.load_task = None;
+    }
+
     pub fn has_key(&self) -> bool {
         matches!(self.load_status, LoadStatus::Loaded { .. })
     }

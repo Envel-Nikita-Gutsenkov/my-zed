@@ -10,7 +10,7 @@ use crate::context::load_context;
 use crate::mention_set::MentionSet;
 use crate::{
     AgentPanel,
-    buffer_codegen::{BufferCodegen, CodegenAlternative, CodegenEvent},
+    buffer_codegen::{BufferCodegen, CodegenEvent},
     inline_prompt_editor::{CodegenStatus, InlineAssistId, PromptEditor, PromptEditorEvent},
     terminal_inline_assistant::TerminalInlineAssistant,
 };
@@ -90,7 +90,7 @@ pub struct InlineAssistant {
     assists: HashMap<InlineAssistId, InlineAssist>,
     assists_by_editor: HashMap<WeakEntity<Editor>, EditorInlineAssists>,
     assist_groups: HashMap<InlineAssistGroupId, InlineAssistGroup>,
-    confirmed_assists: HashMap<InlineAssistId, Entity<CodegenAlternative>>,
+
     prompt_history: VecDeque<String>,
     prompt_builder: Arc<PromptBuilder>,
     fs: Arc<dyn Fs>,
@@ -107,7 +107,7 @@ impl InlineAssistant {
             assists: HashMap::default(),
             assists_by_editor: HashMap::default(),
             assist_groups: HashMap::default(),
-            confirmed_assists: HashMap::default(),
+
             prompt_history: VecDeque::default(),
             prompt_builder,
             fs,
@@ -1032,8 +1032,6 @@ impl InlineAssistant {
 
             if undo {
                 assist.codegen.update(cx, |codegen, cx| codegen.undo(cx));
-            } else {
-                self.confirmed_assists.insert(assist_id, active_alternative);
             }
         }
     }
@@ -1378,6 +1376,11 @@ impl InlineAssistant {
         let old_snapshot = codegen.snapshot(cx);
         let old_buffer = codegen.old_buffer(cx);
         let deleted_row_ranges = codegen.diff(cx).deleted_row_ranges.clone();
+        let removed_lines = Some((old_buffer.entity_id(), deleted_row_ranges.clone()));
+        if decorations.removed_lines == removed_lines {
+            return;
+        }
+        decorations.removed_lines = removed_lines;
 
         editor.update(cx, |editor, cx| {
             let old_blocks = mem::take(&mut decorations.removed_line_block_ids);
@@ -1507,7 +1510,7 @@ impl InlineAssistant {
         &mut self,
         assist_id: InlineAssistId,
         cx: &mut App,
-    ) -> Option<Entity<CodegenAlternative>> {
+    ) -> Option<Entity<crate::buffer_codegen::CodegenAlternative>> {
         self.assists.get(&assist_id).map(|inline_assist| {
             inline_assist
                 .codegen
@@ -1663,6 +1666,7 @@ impl InlineAssist {
                 prompt_block_id,
                 prompt_editor: prompt_editor.clone(),
                 removed_line_block_ids: Default::default(),
+                removed_lines: None,
                 model_explanation: Some(tool_description_block_id),
                 end_block_id,
             }),
@@ -1767,6 +1771,7 @@ struct InlineAssistDecorations {
     prompt_block_id: CustomBlockId,
     prompt_editor: Entity<PromptEditor<BufferCodegen>>,
     removed_line_block_ids: HashSet<CustomBlockId>,
+    removed_lines: Option<(gpui::EntityId, Vec<(Anchor, std::ops::RangeInclusive<u32>)>)>,
     model_explanation: Option<CustomBlockId>,
     end_block_id: CustomBlockId,
 }

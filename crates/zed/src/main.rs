@@ -1,7 +1,6 @@
 // Disable command line from opening on release mode
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod disk_cleanup;
 mod migrate_from_zed;
 mod reliability;
 mod watcher_debug;
@@ -436,20 +435,6 @@ fn main() {
     }
 
     let session_id = Uuid::new_v4().to_string();
-    let cleanup_executor = app.background_executor();
-    app.background_executor()
-        .spawn({
-            let executor = cleanup_executor;
-            async move {
-                loop {
-                    disk_cleanup::run();
-                    executor
-                        .timer(std::time::Duration::from_secs(6 * 60 * 60))
-                        .await;
-                }
-            }
-        })
-        .detach();
     let session = app.background_executor().spawn(Session::new(
         session_id.clone(),
         KeyValueStore::from_app_db(&app_db),
@@ -567,6 +552,7 @@ fn main() {
             AppCommitSha::set_global(app_commit_sha, cx);
         }
         settings::init(cx);
+        agent::spawn_auto_cleanup(cx);
         zlog_settings::init(cx);
         zed::watch_settings_files(fs.clone(), cx);
         handle_keymap_file_changes(user_keymap_file_rx, user_keymap_watcher, cx);

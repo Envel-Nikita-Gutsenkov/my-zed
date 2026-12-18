@@ -67,8 +67,12 @@ const HALLUCINATION_PREFIXES: &[&str] = &[
 /// Removes non-speech annotations and normalises whitespace in one chunk.
 pub fn clean_chunk(text: &str) -> String {
     let mut cleaned = String::with_capacity(text.len());
+    // A dropped annotation line means the two neighbours were separate segments,
+    // so they must not be glued back together even without leading whitespace.
+    let mut annotation_between = false;
 
     for line in text.lines() {
+        let starts_with_space = line.starts_with(char::is_whitespace);
         let mut line = line.trim();
         // Some models prefix every segment with `>>` when audio is long.
         while let Some(rest) = line.strip_prefix('>') {
@@ -79,11 +83,29 @@ pub fn clean_chunk(text: &str) -> String {
             character.is_whitespace() || matches!(character, '♪' | '♫' | '-' | '–' | '—')
         });
         if kept.is_empty() {
+            annotation_between = true;
             continue;
         }
         if !cleaned.is_empty() {
-            cleaned.push(' ');
+            // whisper.cpp breaks its output into segments and every segment
+            // starts on its own line, but a segment boundary can fall inside a
+            // word: "голосовое распозн\nание". Joining such a line with a space
+            // corrupted the word, so a line without leading whitespace that
+            // continues in lowercase mid-word is glued back on instead. A space
+            // or an uppercase letter still marks a real break, which is what
+            // every segment normally carries.
+            let continues_word = !starts_with_space
+                && !annotation_between
+                && cleaned
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+                && kept.chars().next().is_some_and(char::is_lowercase);
+            if !continues_word {
+                cleaned.push(' ');
+            }
         }
+        annotation_between = false;
         cleaned.push_str(kept);
     }
 
@@ -378,6 +400,23 @@ mod tests {
     #[test]
     fn collapses_newlines_and_double_spaces() {
         assert_eq!(clean_chunk("  hello\n\n  world  "), "hello world");
+    }
+
+    #[test]
+    fn rejoins_a_segment_that_split_a_word() {
+        // whisper.cpp cuts audio into fixed windows, so a window boundary can
+        // fall inside a word and each half decodes on its own line; the word
+        // must survive the join. Punctuation on either side means a real break.
+        assert_eq!(
+            clean_chunk("идет голосовое распозн\nавание."),
+            "идет голосовое распознавание."
+        );
+        assert_eq!(
+            clean_chunk("это нестабильно.\nВо-первых, медленно"),
+            "это нестабильно. Во-первых, медленно"
+        );
+        // A capitalised line is a new segment, not the rest of a word.
+        assert_eq!(clean_chunk("привет\nМир"), "привет Мир");
     }
 
     #[test]

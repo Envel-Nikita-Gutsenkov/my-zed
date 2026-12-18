@@ -63,14 +63,14 @@ use crate::alacritty::current_child_signal_mask;
 use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
     AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, OutputParser, PtySender, RegexSearches,
-    append_text_to_term, apply_config, clear_saved_screen, columns, content_text, cursor_blinking,
-    cursor_line, display_offset, display_only_term_config, dropped_history_rows_text,
-    find_from_terminal_point, full_content_range, history_size, last_non_empty_lines, make_content,
-    new_term, open_pty, palette_color, pty_options, pty_term_config, renderable_cells, resize,
-    screen_lines, scroll_display, scroll_to_point, search_matches, selection_text,
-    set_default_cursor_style, set_selection as set_term_selection, shrink_history, shrink_to_used,
-    spawn_event_loop, toggle_vi_mode as toggle_term_vi_mode, total_lines, trim_trailing_spaces,
-    update_selection as update_term_selection, update_selection_to_vi_cursor,
+    append_text_to_term, apply_config, clear_saved_screen, columns, content_text,
+    content_text_tail, cursor_blinking, cursor_line, display_offset, display_only_term_config,
+    dropped_history_rows_text, find_from_terminal_point, full_content_range, history_size,
+    last_non_empty_lines, make_content, new_term, open_pty, palette_color, pty_options,
+    pty_term_config, renderable_cells, resize, screen_lines, scroll_display, scroll_to_point,
+    search_matches, selection_text, set_default_cursor_style, set_selection as set_term_selection,
+    shrink_history, shrink_to_used, spawn_event_loop, toggle_vi_mode as toggle_term_vi_mode,
+    total_lines, update_selection as update_term_selection, update_selection_to_vi_cursor,
     update_vi_cursor_for_scroll, used_lines, vi_goto_point, vi_motion,
 };
 use crate::mappings::colors::to_vte_rgb;
@@ -889,8 +889,15 @@ pub const MAX_SCROLL_HISTORY_LINES: usize = 100_000;
 // Measured on logical cells (columns * size_of::<Cell>()), not a row's `Vec`
 // capacity, which can be up to twice as large after it grows.
 const TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+/// Completed agent tasks keep only a small tail for the expanded view; their
+/// final output is already cached on the thread, so retaining the full task
+/// budget for every finished tool call pins tens of megabytes per command.
+const FINISHED_TASK_SCROLLBACK_BYTE_BUDGET: usize = 512 * 1024;
 
 const TASK_OUTPUT_CAPTURE_BYTE_LIMIT: usize = 256 * 1024;
+/// The tail of a task terminal's output is read from the grid lazily; keeping it
+/// bounded prevents an in-flight snapshot from materializing the full task budget.
+const TASK_OUTPUT_TAIL_BYTE_LIMIT: usize = FINISHED_TASK_SCROLLBACK_BYTE_BUDGET;
 const TASK_OUTPUT_CAPTURE_LINE_LIMIT: usize = 10_000;
 
 /// The start of a task terminal's output, kept outside the display grid so an
@@ -1787,6 +1794,7 @@ impl Terminal {
                         capture,
                         &mut term,
                         self.configured_scrollback_lines,
+                        TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET,
                     );
                 }
                 cx.emit(Event::Wakeup);
@@ -1818,6 +1826,7 @@ impl Terminal {
                         capture,
                         &mut term,
                         self.configured_scrollback_lines,
+                        TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET,
                     );
                 }
                 self.register_task_finished(Some(exit_status), cx);
@@ -1833,12 +1842,10 @@ impl Terminal {
         capture: &mut OutputHeadCapture,
         term: &mut AlacrittyTerm,
         configured_lines: usize,
+        byte_budget: usize,
     ) {
-        let target = Self::scrollback_line_limit_for(
-            configured_lines,
-            columns(term),
-            Some(TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET),
-        );
+        let target =
+            Self::scrollback_line_limit_for(configured_lines, columns(term), Some(byte_budget));
         let history = history_size(term);
         if history <= target {
             return;
@@ -1865,7 +1872,8 @@ impl Terminal {
             return None;
         }
 
-        let tail = trim_trailing_spaces(&content_text(&self.term.lock_unfair()));
+        let (tail, tail_truncated) =
+            content_text_tail(&self.term.lock_unfair(), TASK_OUTPUT_TAIL_BYTE_LIMIT);
         let mut text = capture.text.clone();
         let mut lines = capture.lines;
         if !capture.prefix_is_exact {
@@ -1886,7 +1894,7 @@ impl Terminal {
 
         Some(CapturedTaskOutput {
             text,
-            truncated: !capture.prefix_is_exact,
+            truncated: !capture.prefix_is_exact || tail_truncated,
         })
     }
 
@@ -1919,7 +1927,12 @@ impl Terminal {
                 if self.captured_head.is_some() {
                     resize(term, new_bounds);
                     if let Some(capture) = self.captured_head.as_mut() {
-                        Self::trim_task_scrollback(capture, term, self.configured_scrollback_lines);
+                        Self::trim_task_scrollback(
+                            capture,
+                            term,
+                            self.configured_scrollback_lines,
+                            TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET,
+                        );
                     }
                 } else {
                     // Widening lowers the limit, so lower it after reflow to trim at
@@ -2303,6 +2316,47 @@ impl Terminal {
 
     pub fn shrink_to_used(&mut self) {
         shrink_to_used(&mut self.term.lock());
+    }
+
+    /// Shrinks the retained grid to the post-completion budget. Task terminals
+    /// feed the evicted rows into their head capture first, so the final
+    /// snapshot keeps the beginning and end without retaining the middle.
+    pub fn shrink_finished_scrollback(&mut self) {
+        let mut term = self.term.lock_unfair();
+        let configured_lines = self.configured_scrollback_lines;
+        if let Some(capture) = self.captured_head.as_mut() {
+            Self::trim_task_scrollback(
+                capture,
+                &mut term,
+                configured_lines,
+                FINISHED_TASK_SCROLLBACK_BYTE_BUDGET,
+            );
+        } else {
+            let max_limit = self.scrollback_line_limit(columns(&term));
+            let target = Self::scrollback_line_limit_for(
+                configured_lines,
+                columns(&term),
+                Some(FINISHED_TASK_SCROLLBACK_BYTE_BUDGET),
+            );
+            if history_size(&term) > target {
+                shrink_history(&mut term, target, max_limit);
+            }
+        }
+        // Alacritty keeps up to ~1000 extra rows in its raw-row cache unless the
+        // grid is truncated explicitly.
+        shrink_to_used(&mut term);
+    }
+
+    /// Drops the head capture once the thread has cached the final output.
+    pub fn release_output_capture(&mut self) {
+        self.captured_head = None;
+    }
+
+    pub fn finish_display_output(&mut self) {
+        if !matches!(self.terminal_type, TerminalType::DisplayOnly) || self.subprocess.is_some() {
+            return;
+        }
+        self.output_processor = None;
     }
 
     pub fn scroll_line_up(&mut self) {
@@ -3374,6 +3428,14 @@ impl Terminal {
     ///
     /// Calling this method after the resources have already been released is a no-op.
     pub fn release_pty_resources(&mut self) {
+        if matches!(self.terminal_type, TerminalType::DisplayOnly) {
+            // Headless task terminals run a plain subprocess with no PTY; once
+            // the command is finished, drop its handle and parse buffer too.
+            if self.subprocess.take().is_some() {
+                self.output_processor = None;
+            }
+            return;
+        }
         let TerminalType::Pty { resources, info } = &mut self.terminal_type else {
             return;
         };
@@ -4167,6 +4229,34 @@ mod tests {
 
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
+    async fn test_release_pty_resources_drops_headless_subprocess(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+
+        let (program, args) = ShellBuilder::new(&Shell::System, false)
+            .non_interactive()
+            .build(Some("echo hello-from-subprocess".to_owned()), &[]);
+        let terminal = build_test_subprocess_terminal(cx, program, args).await;
+        let exit_status =
+            terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx));
+        assert_eq!(exit_status.await, Some(ExitStatus::default()));
+        cx.run_until_parked();
+
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(b"\x1b[", cx);
+            assert!(terminal.subprocess.is_some());
+            assert!(terminal.output_processor.is_some());
+            let content = terminal.get_content();
+
+            terminal.release_pty_resources();
+
+            assert!(terminal.subprocess.is_none());
+            assert!(terminal.output_processor.is_none());
+            assert_eq!(terminal.get_content(), content);
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
     async fn test_task_terminal_budget_and_captured_head(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
 
@@ -4197,6 +4287,27 @@ mod tests {
             );
             assert!(captured.truncated);
             assert!(history_size(&terminal.term.lock_unfair()) <= target);
+        });
+
+        let finished_target = (FINISHED_TASK_SCROLLBACK_BYTE_BUDGET
+            / (columns.max(1) * size_of::<AlacrittyCell>()))
+        .max(1);
+        terminal.update(cx, |terminal, _| terminal.shrink_finished_scrollback());
+        terminal.read_with(cx, |terminal, _| {
+            assert!(history_size(&terminal.term.lock_unfair()) <= finished_target);
+            let captured = terminal
+                .captured_output()
+                .expect("task terminal records its output");
+            assert!(
+                captured.text.contains("40000"),
+                "the tail of the output must survive finished scrollback shrinking"
+            );
+            assert!(captured.truncated);
+        });
+
+        terminal.update(cx, |terminal, _| terminal.release_output_capture());
+        terminal.read_with(cx, |terminal, _| {
+            assert!(terminal.captured_output().is_none());
         });
     }
 
@@ -5347,6 +5458,61 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_display_terminal_shrink_finished_scrollback_and_drop_parser(
+        cx: &mut TestAppContext,
+    ) {
+        let bounds = TerminalBounds::new(
+            px(20.),
+            px(10.),
+            bounds(point(px(0.), px(0.)), size(px(1200.), px(160.))),
+        );
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                Some(MAX_SCROLL_HISTORY_LINES),
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                bounds,
+            )
+            .subscribe(cx)
+        });
+
+        let row_bytes = bounds.num_columns() * size_of::<AlacrittyCell>();
+        let finished_target = (FINISHED_TASK_SCROLLBACK_BYTE_BUDGET / row_bytes.max(1)).max(1);
+        let max_lines =
+            terminal.read_with(cx, |terminal, _| terminal.term_config.scrolling_history);
+        assert!(max_lines > finished_target);
+
+        let line_count = finished_target + 100;
+        let output: String = (0..line_count)
+            .map(|line| format!("line {line:06}\r\n"))
+            .collect();
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(output.as_bytes(), cx);
+        });
+        terminal.read_with(cx, |terminal, _| {
+            assert!(history_size(&terminal.term.lock_unfair()) > finished_target);
+        });
+
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(b"\x1b[", cx);
+            assert!(terminal.output_processor.is_some());
+
+            terminal.shrink_finished_scrollback();
+            terminal.finish_display_output();
+
+            assert!(terminal.output_processor.is_none());
+        });
+        terminal.read_with(cx, |terminal, _| {
+            assert!(history_size(&terminal.term.lock_unfair()) <= finished_target);
+            let content = terminal.get_content();
+            assert!(content.contains(&format!("line {:06}", line_count - 1)));
+        });
+    }
+
+    #[gpui::test]
     async fn test_scrollback_limit_is_applied_to_reflowed_rows(cx: &mut TestAppContext) {
         let narrow = TerminalBounds::new(
             px(20.),
@@ -5535,7 +5701,12 @@ mod tests {
                 terminal.write_output(output.as_bytes(), cx);
                 if let Some(capture) = terminal.captured_head.as_mut() {
                     let mut term = terminal.term.lock_unfair();
-                    Terminal::trim_task_scrollback(capture, &mut term, configured);
+                    Terminal::trim_task_scrollback(
+                        capture,
+                        &mut term,
+                        configured,
+                        TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET,
+                    );
                 }
             });
             terminal.read_with(cx, |terminal, _| {

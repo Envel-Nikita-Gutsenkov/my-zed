@@ -1139,6 +1139,8 @@ fn save_llm_provider_form(
                                         available_models,
                                         custom_headers: None,
                                         discover_models: None,
+                                        api_key: None,
+                                        api_key_env: None,
                                     },
                                 );
                         }

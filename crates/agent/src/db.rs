@@ -2,7 +2,7 @@ use crate::{AgentMessage, AgentMessageContent, UserMessage, UserMessageContent};
 use acp_thread::ClientUserMessageId;
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::AgentProfileId;
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use collections::{HashMap, IndexMap};
 use futures::{FutureExt, future::Shared};
@@ -18,7 +18,7 @@ use sqlez::{
 };
 use std::{
     io::{ErrorKind, Write as _},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use ui::SharedString;
@@ -477,6 +477,7 @@ type TokenUsageEventParams = (
 pub(crate) struct ThreadsDatabase {
     executor: BackgroundExecutor,
     connection: Arc<Mutex<Connection>>,
+    sqlite_path: Option<PathBuf>,
     /// In production, saves take real time (serialization, zstd, disk I/O) while
     /// the user keeps typing, so new save requests routinely arrive mid-write.
     /// The test executor completes writes instantly, so tests use this gate to
@@ -488,6 +489,52 @@ pub(crate) struct ThreadsDatabase {
 }
 
 const LIST_THREADS_QUERY: &str = "SELECT id, parent_id, folder_paths, folder_paths_order, summary, updated_at, created_at, estimated_tokens FROM threads ORDER BY updated_at DESC, created_at DESC";
+
+/// Snapshot of the thread database's on-disk footprint and SQLite page state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadsDbStats {
+    pub path: Option<PathBuf>,
+    pub file_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub page_count: u64,
+    pub page_size: u64,
+    pub freelist_count: u64,
+    pub auto_vacuum: u64,
+    pub thread_count: u64,
+    pub largest_thread_estimated_tokens: u64,
+}
+
+impl ThreadsDbStats {
+    pub fn free_bytes(&self) -> u64 {
+        self.freelist_count.saturating_mul(self.page_size)
+    }
+
+    pub fn total_file_bytes(&self) -> u64 {
+        self.file_bytes
+            .saturating_add(self.wal_bytes)
+            .saturating_add(self.shm_bytes)
+    }
+
+    pub fn auto_vacuum_label(&self) -> &'static str {
+        match self.auto_vacuum {
+            1 => "Full",
+            2 => "Incremental",
+            _ => "None",
+        }
+    }
+}
+
+/// Before/after result of compacting the thread database.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DbOptimizeReport {
+    pub before: ThreadsDbStats,
+    pub after: ThreadsDbStats,
+    pub reclaimed_bytes: u64,
+    pub vacuum_ran: bool,
+    pub incremental_vacuum_ran: bool,
+    pub warnings: Vec<String>,
+}
 
 struct GlobalThreadsDatabase(Shared<Task<Result<Arc<ThreadsDatabase>, Arc<anyhow::Error>>>>);
 
@@ -516,8 +563,8 @@ impl ThreadsDatabase {
     }
 
     pub fn new(executor: BackgroundExecutor) -> Result<Self> {
-        let connection = if *ZED_STATELESS {
-            Connection::open_memory(Some("THREAD_FALLBACK_DB"))
+        let (connection, sqlite_path) = if *ZED_STATELESS {
+            (Connection::open_memory(Some("THREAD_FALLBACK_DB")), None)
         } else if cfg!(any(feature = "test-support", test)) {
             // rust stores the name of the test on the current thread.
             // We use this to automatically create a database that will
@@ -525,15 +572,26 @@ impl ThreadsDatabase {
             // but not with concurrent tests.
             let thread = std::thread::current();
             let test_name = thread.name();
-            Connection::open_memory(Some(&format!(
-                "THREAD_FALLBACK_{}",
-                test_name.unwrap_or_default()
-            )))
+            (
+                Connection::open_memory(Some(&format!(
+                    "THREAD_FALLBACK_{}",
+                    test_name.unwrap_or_default()
+                ))),
+                None,
+            )
         } else {
             let threads_dir = paths::data_dir().join("threads");
             std::fs::create_dir_all(&threads_dir)?;
             let sqlite_path = threads_dir.join("threads.db");
-            Connection::open_file(&sqlite_path.to_string_lossy())
+            let connection = Connection::open_file(&sqlite_path.to_string_lossy());
+            // New databases get incremental auto-vacuum from the start; existing
+            // databases only switch mode after a full VACUUM, which is left to the
+            // explicit storage optimization so startup never rewrites the file.
+            connection
+                .exec("PRAGMA auto_vacuum = INCREMENTAL")
+                .and_then(|mut exec| exec())
+                .log_err();
+            (connection, Some(sqlite_path))
         };
 
         connection.exec(indoc! {"
@@ -681,6 +739,7 @@ impl ThreadsDatabase {
         let db = Self {
             executor,
             connection: Arc::new(Mutex::new(connection)),
+            sqlite_path,
             #[cfg(test)]
             write_gate: Mutex::new(None),
             #[cfg(test)]
@@ -688,6 +747,24 @@ impl ThreadsDatabase {
         };
 
         Ok(db)
+    }
+
+    pub fn storage_stats(&self) -> Task<Result<ThreadsDbStats>> {
+        let connection = self.connection.clone();
+        let sqlite_path = self.sqlite_path.clone();
+        self.executor.spawn(async move {
+            let connection = connection.lock();
+            read_threads_db_stats(&connection, sqlite_path.as_deref())
+        })
+    }
+
+    pub fn optimize_storage(&self) -> Task<Result<DbOptimizeReport>> {
+        let connection = self.connection.clone();
+        let sqlite_path = self.sqlite_path.clone();
+        self.executor.spawn(async move {
+            let connection = connection.lock();
+            optimize_threads_connection(&connection, sqlite_path.as_deref())
+        })
     }
 
     fn save_thread_sync(
@@ -1252,6 +1329,118 @@ impl ThreadsDatabase {
             Ok(())
         })
     }
+}
+
+/// Reads the on-disk footprint and page statistics of the threads database.
+pub(crate) fn read_threads_db_stats(
+    connection: &Connection,
+    path: Option<&Path>,
+) -> Result<ThreadsDbStats> {
+    let page_count = pragma_i64(connection, "PRAGMA page_count")?.max(0) as u64;
+    let page_size = pragma_i64(connection, "PRAGMA page_size")?.max(0) as u64;
+    let freelist_count = pragma_i64(connection, "PRAGMA freelist_count")?.max(0) as u64;
+    let auto_vacuum = pragma_i64(connection, "PRAGMA auto_vacuum")?.max(0) as u64;
+    let (thread_count, largest_thread_estimated_tokens) = {
+        let mut select = connection.select_row::<(i64, i64)>(
+            "SELECT COUNT(*), COALESCE(MAX(estimated_tokens), 0) FROM threads",
+        )?;
+        select()?.unwrap_or((0, 0))
+    };
+    let (file_bytes, wal_bytes, shm_bytes) = match path {
+        Some(path) => (
+            file_len(path),
+            file_len(&sqlite_sidecar_path(path, "-wal")),
+            file_len(&sqlite_sidecar_path(path, "-shm")),
+        ),
+        None => (0, 0, 0),
+    };
+    Ok(ThreadsDbStats {
+        path: path.map(Path::to_path_buf),
+        file_bytes,
+        wal_bytes,
+        shm_bytes,
+        page_count,
+        page_size,
+        freelist_count,
+        auto_vacuum,
+        thread_count: thread_count.max(0) as u64,
+        largest_thread_estimated_tokens: largest_thread_estimated_tokens.max(0) as u64,
+    })
+}
+
+/// Switches the database to incremental auto-vacuum and reclaims free pages.
+///
+/// Changing `auto_vacuum` on an existing database only takes effect after a full
+/// `VACUUM`, so that is done once when the mode is not already incremental.
+/// Later runs can reclaim free pages cheaply with `PRAGMA incremental_vacuum`.
+pub(crate) fn optimize_threads_connection(
+    connection: &Connection,
+    path: Option<&Path>,
+) -> Result<DbOptimizeReport> {
+    let before = read_threads_db_stats(connection, path)?;
+    let mut warnings = Vec::new();
+    let mut vacuum_ran = false;
+    let mut incremental_vacuum_ran = false;
+
+    let auto_vacuum = pragma_i64(connection, "PRAGMA auto_vacuum")?;
+    if auto_vacuum != 2 {
+        connection
+            .exec("PRAGMA auto_vacuum = INCREMENTAL")
+            .context("Failed to enable incremental auto-vacuum")?()?;
+        connection
+            .exec("VACUUM")
+            .context("Failed to vacuum the threads database")?()?;
+        vacuum_ran = true;
+    } else {
+        connection
+            .exec("PRAGMA incremental_vacuum")
+            .context("Failed to run incremental vacuum on the threads database")?()?;
+        incremental_vacuum_ran = true;
+    }
+
+    let after = read_threads_db_stats(connection, path)?;
+    if after.auto_vacuum != 2 {
+        warnings.push(format!(
+            "auto_vacuum mode is {} instead of incremental after compaction",
+            after.auto_vacuum
+        ));
+    }
+    let reclaimed_bytes = before
+        .total_file_bytes()
+        .saturating_sub(after.total_file_bytes());
+    Ok(DbOptimizeReport {
+        before,
+        after,
+        reclaimed_bytes,
+        vacuum_ran,
+        incremental_vacuum_ran,
+        warnings,
+    })
+}
+
+fn pragma_i64(connection: &Connection, query: &str) -> Result<i64> {
+    let mut select = connection.select_row::<i64>(query)?;
+    Ok(select()?.unwrap_or(0))
+}
+
+fn file_len(path: &Path) -> u64 {
+    match std::fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == ErrorKind::NotFound => 0,
+        Err(error) => {
+            log::debug!(
+                "failed to read metadata for {}: {error:#}",
+                path.display()
+            );
+            0
+        }
+    }
+}
+
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut file_name = path.as_os_str().to_os_string();
+    file_name.push(suffix);
+    PathBuf::from(file_name)
 }
 
 /// Records a completed request's token usage into the statistics store.

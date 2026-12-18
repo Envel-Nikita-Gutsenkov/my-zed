@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::to_string_pretty;
 use settings::{Settings, SettingsStore};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt::{Formatter, Write};
 use std::ops::Range;
@@ -1067,6 +1067,29 @@ impl AgentThreadEntry {
                     || compaction.summary.markdowns().any(has_pending_render)
             }
             Self::Elicitation(_) => false,
+        }
+    }
+
+    fn images(&self) -> Vec<&Arc<gpui::Image>> {
+        match self {
+            Self::UserMessage(message) => message.content.images().collect(),
+            Self::AssistantMessage(message) => message
+                .chunks
+                .iter()
+                .flat_map(|chunk| {
+                    let (AssistantMessageChunk::Message { block, .. }
+                    | AssistantMessageChunk::Thought { block, .. }) = chunk;
+                    block.images()
+                })
+                .collect(),
+            Self::SessionMessage(message) => message.content.images().collect(),
+            Self::ToolCall(call) => call
+                .content()
+                .iter()
+                .filter_map(|content| Some(content.image()?.0))
+                .collect(),
+            Self::ContextCompaction(compaction) => compaction.summary.images().collect(),
+            Self::Elicitation(_) => Vec::new(),
         }
     }
 
@@ -2292,6 +2315,10 @@ impl MessageContent {
 
     pub fn markdowns(&self) -> impl Iterator<Item = &Entity<Markdown>> {
         self.blocks().filter_map(|block| block.markdown())
+    }
+
+    fn images(&self) -> impl Iterator<Item = &Arc<gpui::Image>> {
+        self.blocks().filter_map(|block| Some(block.image()?.0))
     }
 
     pub fn visible_content(&self, cx: &App) -> bool {
@@ -3803,6 +3830,37 @@ fn stop_reason_from_v1(reason: &acp_v1::StopReason) -> Option<acp_v2::StopReason
     })
 }
 
+const MAX_PENDING_TERMINAL_OUTPUT_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct PendingTerminalOutput {
+    chunks: VecDeque<Vec<u8>>,
+    total_bytes: usize,
+}
+
+impl PendingTerminalOutput {
+    fn push(&mut self, mut data: Vec<u8>) {
+        if data.len() > MAX_PENDING_TERMINAL_OUTPUT_BYTES {
+            let mut start = data.len() - MAX_PENDING_TERMINAL_OUTPUT_BYTES;
+            if let Some(newline) = data[..start].iter().rposition(|&byte| byte == b'\n') {
+                start = newline + 1;
+            }
+            while start < data.len() && (data[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+            data.drain(..start);
+        }
+        self.total_bytes += data.len();
+        self.chunks.push_back(data);
+        while self.total_bytes > MAX_PENDING_TERMINAL_OUTPUT_BYTES {
+            let Some(removed) = self.chunks.pop_front() else {
+                break;
+            };
+            self.total_bytes -= removed.len();
+        }
+    }
+}
+
 pub struct AcpThread {
     session_info: AgentSessionInfo,
     parent_session_id: Option<acp_v2::SessionId>,
@@ -3841,7 +3899,7 @@ pub struct AcpThread {
     _observe_prompt_capabilities: Task<anyhow::Result<()>>,
     _idle_sleep_subscriptions: Vec<Subscription>,
     terminals: HashMap<acp_v2::TerminalId, Entity<Terminal>>,
-    pending_terminal_output: HashMap<acp_v2::TerminalId, Vec<Vec<u8>>>,
+    pending_terminal_output: HashMap<acp_v2::TerminalId, PendingTerminalOutput>,
     pending_terminal_exit: HashMap<acp_v2::TerminalId, acp_v1::TerminalExitStatus>,
     had_error: bool,
     local_execution_error: Option<Arc<anyhow::Error>>,
@@ -3855,6 +3913,11 @@ pub struct AcpThread {
     /// reveal text gradually without changing the authoritative message.
     streaming_text_buffer: Option<StreamingTextBuffer>,
     idle_sleep_prevention: IdleSleepPrevention,
+    /// One GPUI asset claim per image ID that has entered `entries`. Replaced images keep
+    /// their claim until truncation or release.
+    image_claims: HashMap<u64, Arc<gpui::Image>>,
+    /// Number of leading entries whose images `NewEntry` has claimed.
+    claimed_entry_count: usize,
 }
 
 enum IdleSleepPrevention {
@@ -4122,14 +4185,20 @@ impl AcpThread {
                     }
                     this.update_idle_sleep_prevention(cx);
                 }
+                AcpThreadEvent::NewEntry => {
+                    // One update can push several entries before this handler runs.
+                    for ix in this.claimed_entry_count..this.entries.len() {
+                        this.claim_images(ix, cx);
+                    }
+                    this.claimed_entry_count = this.entries.len();
+                }
+                AcpThreadEvent::EntryUpdated(ix) => this.claim_images(*ix, cx),
                 AcpThreadEvent::PromptUpdated
                 | AcpThreadEvent::ActivityConfirmedIdle
                 | AcpThreadEvent::SubmissionUpdated(_)
-                | AcpThreadEvent::NewEntry
                 | AcpThreadEvent::TitleUpdated
                 | AcpThreadEvent::NoticesUpdated
                 | AcpThreadEvent::TokenUsageUpdated(_)
-                | AcpThreadEvent::EntryUpdated(_)
                 | AcpThreadEvent::Retry(_)
                 | AcpThreadEvent::SubagentSpawned(_)
                 | AcpThreadEvent::SubagentAssociationUpdated
@@ -4144,6 +4213,12 @@ impl AcpThread {
                 | AcpThreadEvent::ConfigOptionsUpdated(_)
                 | AcpThreadEvent::WorkingDirectoriesUpdated => {}
             });
+        cx.on_release(|this, cx| {
+            for (_, image) in this.image_claims.drain() {
+                image.release_asset(cx);
+            }
+        })
+        .detach();
 
         let receipt_submissions = connection.receipt_submissions(&session_id, cx);
         Self {
@@ -4201,6 +4276,8 @@ impl AcpThread {
             ui_scroll_position: None,
             streaming_text_buffer: None,
             idle_sleep_prevention: IdleSleepPrevention::Inactive,
+            image_claims: HashMap::default(),
+            claimed_entry_count: 0,
         }
     }
 
@@ -6095,6 +6172,18 @@ impl AcpThread {
         })
     }
 
+    fn claim_images(&mut self, ix: usize, cx: &mut App) {
+        let Some(entry) = self.entries.get(ix) else {
+            return;
+        };
+        for image in entry.images() {
+            self.image_claims.entry(image.id()).or_insert_with(|| {
+                image.claim_asset(cx);
+                image.clone()
+            });
+        }
+    }
+
     fn push_entry(&mut self, entry: AgentThreadEntry, cx: &mut Context<Self>) {
         self.flush_streaming_text(cx);
         self.entries.push(entry);
@@ -6112,6 +6201,16 @@ impl AcpThread {
             })
             .collect::<Vec<_>>();
         self.entries.truncate(index);
+        self.claimed_entry_count = self.claimed_entry_count.min(index);
+        let images = self
+            .entries
+            .iter()
+            .flat_map(AgentThreadEntry::images)
+            .map(|image| image.id())
+            .collect::<HashSet<_>>();
+        for (_, image) in self.image_claims.extract_if(|id, _| !images.contains(id)) {
+            image.release_asset(cx);
+        }
         for id in removed_requests {
             self.resolve_permission_request(id, RequestPermissionOutcome::Cancelled, cx);
         }
@@ -8179,7 +8278,7 @@ impl AcpThread {
                     for terminal_id in terminals_to_remove {
                         if let Some(terminal) = this.terminals.remove(&terminal_id) {
                             terminal.update(cx, |terminal, cx| {
-                                terminal.kill(cx);
+                                terminal.release(cx);
                             });
                         }
                     }
@@ -8577,7 +8676,7 @@ impl AcpThread {
             .remove(&terminal_id)
             .ok_or_else(|| terminal_not_found(&terminal_id))?
             .update(cx, |terminal, cx| {
-                terminal.kill(cx);
+                terminal.release(cx);
             });
 
         Ok(())
@@ -8669,6 +8768,13 @@ impl AcpThread {
         terminal.update(cx, |terminal, cx| terminal.append_display_bytes(data, cx))
     }
 
+    fn push_pending_terminal_output(&mut self, terminal_id: acp_v2::TerminalId, data: Vec<u8>) {
+        self.pending_terminal_output
+            .entry(terminal_id)
+            .or_default()
+            .push(data);
+    }
+
     fn ensure_display_terminal(
         &mut self,
         terminal_id: acp_v2::TerminalId,
@@ -8724,9 +8830,9 @@ impl AcpThread {
         })
         .detach();
         self.terminals.insert(terminal_id.clone(), entity.clone());
-        if let Some(chunks) = self.pending_terminal_output.remove(&terminal_id) {
+        if let Some(pending) = self.pending_terminal_output.remove(&terminal_id) {
             entity.update(cx, |terminal, cx| {
-                for data in chunks {
+                for data in pending.chunks {
                     terminal.write_display_output(&data, cx);
                 }
             });
@@ -8784,10 +8890,7 @@ impl AcpThread {
                         term.write_display_output(&data, cx);
                     });
                 } else {
-                    self.pending_terminal_output
-                        .entry(terminal_id)
-                        .or_default()
-                        .push(data);
+                    self.push_pending_terminal_output(terminal_id, data);
                 }
             }
             TerminalProviderEvent::TitleChanged { terminal_id, title } => {
@@ -8857,7 +8960,7 @@ mod tests {
     use futures::stream::StreamExt as _;
     use futures::{channel::mpsc, future::LocalBoxFuture, select};
     use gpui::UpdateGlobal as _;
-    use gpui::{App, AsyncApp, TaskExt as _, TestAppContext, WeakEntity};
+    use gpui::{App, AsyncApp, TaskExt as _, TestAppContext, VisualTestContext, WeakEntity};
     use indoc::indoc;
     use project::{AgentId, FakeFs};
     use rand::{distr, prelude::*};
@@ -10122,6 +10225,60 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_threads_release_image_claims(cx: &mut TestAppContext) {
+        init_test(cx);
+        let first = new_test_thread(cx).await;
+        let second = new_test_thread(cx).await;
+        let cx = cx.add_empty_window();
+        let set_message = |thread: &Entity<AcpThread>,
+                           content: Option<Vec<acp_v2::ContentBlock>>,
+                           cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| {
+                let message = acp_v2::AgentMessage::new("answer").content(content);
+                thread.upsert_assistant_message(message, cx).unwrap();
+                only_keyed_message(thread).1.images().next().cloned()
+            })
+        };
+        let image = set_message(&first, Some(vec![message_test_image()]), cx).expect("image");
+        let is_cached = |cx: &mut VisualTestContext| cx.read(|cx| image.is_asset_cached(cx));
+        cx.update(|window, cx| image.clone().get_render_image(window, cx));
+
+        set_message(&second, Some(vec!["text".into()]), cx);
+        set_message(&second, Some(vec![message_test_image()]), cx);
+        first.update(cx, |thread, cx| thread.truncate_entries(0, cx));
+        assert!(is_cached(cx), "the second thread still has the image");
+
+        set_message(&second, None, cx);
+        drop(second);
+        cx.update(|_, _| {});
+        assert!(!is_cached(cx), "released with the second thread");
+
+        set_message(&first, Some(vec![message_test_image()]), cx);
+        cx.update(|window, cx| image.clone().get_render_image(window, cx));
+        first.update(cx, |thread, cx| thread.truncate_entries(0, cx));
+        assert!(!is_cached(cx), "truncation releases the image");
+    }
+
+    #[gpui::test]
+    async fn test_claims_images_of_entries_pushed_in_one_update(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let cx = cx.add_empty_window();
+        let image = thread.update(cx, |thread, cx| {
+            thread.push_user_content_block(None, message_test_image(), cx);
+            thread.push_assistant_content_block("reply".into(), false, cx);
+            thread.entries[0].images()[0].clone()
+        });
+        cx.update(|window, cx| image.clone().get_render_image(window, cx));
+        thread.update(cx, |thread, cx| thread.truncate_entries(1, cx));
+        assert!(cx.read(|cx| image.is_asset_cached(cx)));
+
+        drop(thread);
+        cx.update(|_, _| {});
+        assert!(!cx.read(|cx| image.is_asset_cached(cx)));
+    }
+
+    #[gpui::test]
     async fn test_message_content_preserves_streaming_entities(cx: &mut TestAppContext) {
         init_test(cx);
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
@@ -11095,6 +11252,162 @@ mod tests {
             content.contains("hello buffered"),
             "expected buffered output to render, got: {content}"
         );
+    }
+
+    #[gpui::test]
+    async fn test_pending_terminal_output_is_bounded_before_created(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(
+                    project,
+                    PathList::new(&[std::path::Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        let terminal_id = acp_v1::TerminalId::new(uuid::Uuid::new_v4().to_string());
+        let terminal_id_v2 = acp_v2::TerminalId::new(terminal_id.0.clone());
+
+        thread.update(cx, |thread, cx| {
+            for index in 0..600 {
+                let data = format!("chunk {index:04} {}\n", "x".repeat(1000)).into_bytes();
+                thread.on_terminal_provider_event(
+                    TerminalProviderEvent::Output {
+                        terminal_id: terminal_id.clone(),
+                        data,
+                    },
+                    cx,
+                );
+            }
+        });
+        thread.read_with(cx, |thread, _| {
+            let pending = thread
+                .pending_terminal_output
+                .get(&terminal_id_v2)
+                .expect("pending output buffered");
+            assert!(pending.total_bytes > 0);
+            assert!(pending.total_bytes <= MAX_PENDING_TERMINAL_OUTPUT_BYTES);
+        });
+
+        let lower = cx.new(|cx| {
+            let builder = ::terminal::TerminalBuilder::new_display_only(
+                ::terminal::terminal_settings::CursorShape::default(),
+                ::terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            );
+            builder.subscribe(cx)
+        });
+        thread.update(cx, |thread, cx| {
+            thread.on_terminal_provider_event(
+                TerminalProviderEvent::Created {
+                    terminal_id: terminal_id.clone(),
+                    label: "Pending Cap Test".to_string(),
+                    cwd: None,
+                    output_byte_limit: None,
+                    terminal: lower,
+                },
+                cx,
+            );
+        });
+
+        let output = thread.read_with(cx, |thread, cx| {
+            assert!(thread.pending_terminal_output.is_empty());
+            let term = thread.terminal(terminal_id_v2.clone()).unwrap();
+            term.read(cx).current_output(cx)
+        });
+        assert!(
+            output.output.contains("chunk 0599"),
+            "latest output must be kept"
+        );
+        assert!(
+            !output.output.contains("chunk 0000"),
+            "oldest output must be dropped"
+        );
+        assert!(output.output.len() <= MAX_PENDING_TERMINAL_OUTPUT_BYTES + 1024);
+    }
+
+    #[gpui::test]
+    async fn test_running_display_terminal_output_is_capped_without_byte_limit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(
+                    project,
+                    PathList::new(&[std::path::Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        let terminal_id = acp_v1::TerminalId::new(uuid::Uuid::new_v4().to_string());
+        let terminal_id_v2 = acp_v2::TerminalId::new(terminal_id.0.clone());
+        let lower = cx.new(|cx| {
+            let builder = ::terminal::TerminalBuilder::new_display_only(
+                ::terminal::terminal_settings::CursorShape::default(),
+                ::terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            );
+            builder.subscribe(cx)
+        });
+        thread.update(cx, |thread, cx| {
+            thread.on_terminal_provider_event(
+                TerminalProviderEvent::Created {
+                    terminal_id: terminal_id.clone(),
+                    label: "Output Cap Test".to_string(),
+                    cwd: None,
+                    output_byte_limit: None,
+                    terminal: lower,
+                },
+                cx,
+            );
+        });
+
+        let data = format!(
+            "HEAD_MARKER\n{}\nTAIL_MARKER\n",
+            "\u{10000}".repeat(320_000)
+        );
+        thread.update(cx, |thread, cx| {
+            thread.on_terminal_provider_event(
+                TerminalProviderEvent::Output {
+                    terminal_id: terminal_id.clone(),
+                    data: data.into_bytes(),
+                },
+                cx,
+            );
+        });
+
+        let output = thread.read_with(cx, |thread, cx| {
+            let term = thread.terminal(terminal_id_v2.clone()).unwrap();
+            term.read(cx).current_output(cx)
+        });
+        assert!(
+            output.truncated,
+            "oversized running output must be marked truncated"
+        );
+        assert!(output.output.len() <= crate::terminal::MAX_RETAINED_OUTPUT_BYTES);
+        assert!(output.output.contains("HEAD_MARKER"));
+        assert!(output.output.contains("TAIL_MARKER"));
+        assert!(output.output.contains('…'), "middle should be elided");
     }
 
     #[gpui::test]

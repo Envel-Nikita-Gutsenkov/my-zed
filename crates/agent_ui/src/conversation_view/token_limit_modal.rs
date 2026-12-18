@@ -41,12 +41,13 @@ impl TokenLimitModal {
             editor
         });
 
-        let editor_subscription = cx.subscribe(&limit_editor, |this, _, event: &EditorEvent, cx| {
-            if matches!(event, EditorEvent::BufferEdited) && this.error.is_some() {
-                this.error = None;
-                cx.notify();
-            }
-        });
+        let editor_subscription =
+            cx.subscribe(&limit_editor, |this, _, event: &EditorEvent, cx| {
+                if matches!(event, EditorEvent::BufferEdited) && this.error.is_some() {
+                    this.error = None;
+                    cx.notify();
+                }
+            });
 
         Self {
             thread_id,
@@ -98,12 +99,15 @@ impl TokenLimitModal {
                     .on_click(cx.listener(|this, _, _, cx| this.apply_limit(None, cx))),
             )
             .children(PRESET_TOKEN_LIMITS.into_iter().map(|preset| {
-                Button::new(format!("token-limit-preset-{preset}"), format_tokens(preset))
-                    .style(ButtonStyle::Outlined)
-                    .label_size(LabelSize::Small)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apply_limit(Some(preset), cx);
-                    }))
+                Button::new(
+                    format!("token-limit-preset-{preset}"),
+                    format_tokens(preset),
+                )
+                .style(ButtonStyle::Outlined)
+                .label_size(LabelSize::Small)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply_limit(Some(preset), cx);
+                }))
             }))
     }
 
@@ -251,9 +255,7 @@ impl Render for TokenLimitModal {
 pub(crate) fn parse_token_limit(input: &str) -> Result<Option<u64>, SharedString> {
     let normalized: String = input
         .chars()
-        .filter(|character| {
-            !character.is_whitespace() && *character != '_' && *character != ','
-        })
+        .filter(|character| !character.is_whitespace() && *character != '_' && *character != ',')
         .collect();
     if normalized.is_empty() {
         return Ok(None);
@@ -263,12 +265,14 @@ pub(crate) fn parse_token_limit(input: &str) -> Result<Option<u64>, SharedString
         Some(last @ ('k' | 'K' | 'к' | 'К')) => {
             (&normalized[..normalized.len() - last.len_utf8()], 1_000u64)
         }
-        Some(last @ ('m' | 'M' | 'м' | 'М')) => {
-            (&normalized[..normalized.len() - last.len_utf8()], 1_000_000u64)
-        }
-        Some(last @ ('b' | 'B' | 'б' | 'Б')) => {
-            (&normalized[..normalized.len() - last.len_utf8()], 1_000_000_000u64)
-        }
+        Some(last @ ('m' | 'M' | 'м' | 'М')) => (
+            &normalized[..normalized.len() - last.len_utf8()],
+            1_000_000u64,
+        ),
+        Some(last @ ('b' | 'B' | 'б' | 'Б')) => (
+            &normalized[..normalized.len() - last.len_utf8()],
+            1_000_000_000u64,
+        ),
         _ => (normalized.as_str(), 1u64),
     };
 
@@ -278,7 +282,10 @@ pub(crate) fn parse_token_limit(input: &str) -> Result<Option<u64>, SharedString
     if parts.next().is_some() || integer_part.is_empty() {
         return Err(invalid_number());
     }
-    if !integer_part.chars().all(|character| character.is_ascii_digit()) {
+    if !integer_part
+        .chars()
+        .all(|character| character.is_ascii_digit())
+    {
         return Err(invalid_number());
     }
 
@@ -310,9 +317,7 @@ pub(crate) fn parse_token_limit(input: &str) -> Result<Option<u64>, SharedString
                 "Too many decimal places for this suffix.",
             ));
         }
-        let fraction_value = fraction
-            .parse::<u128>()
-            .map_err(|_| invalid_number())?;
+        let fraction_value = fraction.parse::<u128>().map_err(|_| invalid_number())?;
         let scale = 10u128.pow(scale_power - fraction.len() as u32);
         total = total
             .checked_add(
@@ -328,9 +333,7 @@ pub(crate) fn parse_token_limit(input: &str) -> Result<Option<u64>, SharedString
         .filter(|limit| *limit <= i64::MAX as u64)
         .ok_or_else(|| SharedString::from("Token limit is too large."))?;
     if limit == 0 {
-        return Err(SharedString::from(
-            "Token limit must be greater than 0.",
-        ));
+        return Err(SharedString::from("Token limit must be greater than 0."));
     }
 
     Ok(Some(limit))

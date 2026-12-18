@@ -86,8 +86,9 @@ impl DisplayedImage {
     }
 
     fn release(self, window: &mut Window, cx: &mut App) {
-        self.drop_atlas_entry(window);
-        self.source_image.remove_asset(cx);
+        if self.source_image.clone().release_asset(cx) {
+            self.drop_atlas_entry(window);
+        }
     }
 }
 
@@ -103,16 +104,24 @@ impl ImageView {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let mut claim_transferred = false;
         if let Some(pending_image) = self.pending_image.take() {
-            if pending_image.id() != image.id() {
-                pending_image.remove_asset(cx);
-            } else if render_image.is_none() {
-                self.pending_image = Some(pending_image);
+            if pending_image.id() == image.id() {
+                if render_image.is_none() {
+                    self.pending_image = Some(pending_image);
+                    return;
+                }
+                claim_transferred = true;
+            } else {
+                pending_image.release_asset(cx);
             }
         }
 
         let Some(render_image) = render_image else {
-            self.pending_image.get_or_insert_with(|| image.clone());
+            if !claim_transferred && self.pending_image.is_none() {
+                image.claim_asset(cx);
+                self.pending_image = Some(image.clone());
+            }
             return;
         };
 
@@ -121,15 +130,17 @@ impl ImageView {
             .as_ref()
             .is_some_and(|displayed_image| displayed_image.render_image.id == render_image.id)
         {
+            if claim_transferred {
+                image.clone().release_asset(cx);
+            }
             return;
         }
 
+        if !claim_transferred {
+            image.claim_asset(cx);
+        }
         if let Some(previous) = self.displayed_image.take() {
-            if previous.source_image.id() == image.id() {
-                previous.drop_atlas_entry(window);
-            } else {
-                previous.release(window, cx);
-            }
+            previous.release(window, cx);
         }
 
         self.displayed_image = Some(DisplayedImage {
@@ -147,6 +158,7 @@ impl ImageView {
         // Start loading the image to render in the background to prevent the view
         // from flickering in most cases.
         let pending_image = image_item.read(cx).image.clone();
+        pending_image.claim_asset(cx);
         let _render_image = pending_image.clone().get_render_image(window, cx);
 
         cx.subscribe(&image_item, Self::on_image_event).detach();
@@ -158,11 +170,12 @@ impl ImageView {
         })
         .detach();
         cx.on_release_in(window, |this, window, cx| {
-            let image_data = this.image_item.read(cx).image.clone();
-            if let Some(image) = image_data.clone().get_render_image(window, cx) {
-                cx.drop_image(image, None);
+            if let Some(displayed_image) = this.displayed_image.take() {
+                displayed_image.release(window, cx);
             }
-            image_data.remove_asset(cx);
+            if let Some(pending_image) = this.pending_image.take() {
+                pending_image.release_asset(cx);
+            }
         })
         .detach();
 

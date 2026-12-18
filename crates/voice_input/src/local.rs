@@ -244,6 +244,51 @@ pub async fn install_whisper_binary(
     Ok(binary)
 }
 
+/// Resolves the local engine and the model file it should load.
+fn local_engine_and_model(settings: &VoiceInputSettings) -> Result<(LocalEngine, PathBuf)> {
+    let local = settings.content().local();
+    if let Some(path) = local.model_path() {
+        let engine = catalog_engine(local.engine())?;
+        return Ok((engine, PathBuf::from(path)));
+    }
+
+    let model_id = local.model();
+    let model = catalog::local_model(model_id)
+        .ok_or_else(|| anyhow!("unknown `voice_input.local.model` {model_id:?}"))?;
+    let dir = catalog::model_dir_in(&models_dir(settings), model);
+    if !catalog::is_downloaded_in(&dir, model) {
+        anyhow::bail!(
+            "the local model {model_id:?} is not downloaded yet; open the microphone menu to fetch it or set `voice_input.local.model_path`"
+        );
+    }
+    Ok((model.engine, primary_path(model, &dir)?))
+}
+
+/// Starts the local model server ahead of the first live chunk.
+///
+/// Loading a model into memory costs seconds (a Large model takes ~10 s on
+/// CPU), and that cost used to land on the first live chunk, so the whole load
+/// happened while the user was already speaking and nothing appeared in the
+/// composer. Warming the server when the recording starts moves that wait to
+/// the moment the microphone opens, where it overlaps with the first sentence.
+pub async fn prewarm_local(
+    executor: &BackgroundExecutor,
+    settings: &VoiceInputSettings,
+) -> Result<()> {
+    let local = settings.content().local();
+    let (engine, model_path) = local_engine_and_model(settings)?;
+    if engine != LocalEngine::WhisperCpp {
+        return Ok(());
+    }
+    let binary = catalog::resolve_binary(engine, local.binary_path().map(Path::new))?;
+    let Some(server_binary) = whisper_server_binary(&binary) else {
+        return Ok(());
+    };
+    ensure_whisper_server(executor, &server_binary, &model_path, local.threads())
+        .await
+        .map(|_port| ())
+}
+
 /// Transcribes 16 kHz mono WAV audio with a local model.
 pub async fn transcribe_local(
     executor: &BackgroundExecutor,
@@ -258,21 +303,7 @@ pub async fn transcribe_local(
     let binary_path = local.binary_path().map(Path::new);
     let extra_args = local.extra_args();
 
-    let (engine, model_path) = if let Some(path) = local.model_path() {
-        let engine = catalog_engine(local.engine())?;
-        (engine, PathBuf::from(path))
-    } else {
-        let model_id = local.model();
-        let model = catalog::local_model(model_id)
-            .ok_or_else(|| anyhow!("unknown `voice_input.local.model` {model_id:?}"))?;
-        let dir = catalog::model_dir_in(&models_dir(settings), model);
-        if !catalog::is_downloaded_in(&dir, model) {
-            anyhow::bail!(
-                "the local model {model_id:?} is not downloaded yet; open the microphone menu to fetch it or set `voice_input.local.model_path`"
-            );
-        }
-        (model.engine, primary_path(model, &dir)?)
-    };
+    let (engine, model_path) = local_engine_and_model(settings)?;
 
     let binary = catalog::resolve_binary(engine, binary_path)?;
     let wav_path = write_temp_wav(wav)?;
@@ -309,7 +340,29 @@ pub async fn transcribe_local(
                     )
                     .await
                 }
-                Err(error) => Err(error),
+                Err(server_error) => {
+                    log::warn!(
+                        "whisper-server request failed, falling back to a one-shot run: {server_error:#}"
+                    );
+                    match run_whisper_cpp(
+                        executor,
+                        &binary,
+                        &model_path,
+                        &wav_path,
+                        &language,
+                        local.threads(),
+                        prompt_context,
+                        extra_args,
+                        timeout,
+                    )
+                    .await
+                    {
+                        Ok(text) => Ok(text),
+                        Err(cli_error) => Err(server_error.context(format!(
+                            "one-shot whisper-cli fallback also failed: {cli_error:#}"
+                        ))),
+                    }
+                }
             }
         }
         LocalEngine::SherpaOnnx => {
@@ -636,6 +689,15 @@ async fn request_whisper_server(
         .position(|window| window == b"\r\n\r\n")
         .map(|index| index + 4)
         .ok_or_else(|| anyhow!("whisper-server returned a malformed response"))?;
+    let header = String::from_utf8_lossy(&response[..body_start]);
+    let status_line = header.lines().next().unwrap_or_default();
+    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
+        let body = String::from_utf8_lossy(&response[body_start..]);
+        anyhow::bail!(
+            "whisper-server rejected the request ({status_line}): {}",
+            tail(body.trim(), 400)
+        );
+    }
     let json: serde_json::Value = serde_json::from_slice(&response[body_start..])
         .context("whisper-server returned invalid JSON")?;
     Ok(json

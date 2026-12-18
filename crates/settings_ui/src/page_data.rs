@@ -15,8 +15,9 @@ use crate::{
     pages::{
         open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
         render_llm_providers_page, render_mcp_servers_page, render_sandbox_settings_page,
-        render_skills_setup_page, render_supervisor_settings_page,
-        render_tool_permissions_setup_page, render_voice_input_page,
+        render_skills_setup_page, render_storage_settings_page,
+        render_supervisor_settings_page, render_tool_permissions_setup_page,
+        render_voice_input_page,
     },
 };
 
@@ -79,6 +80,7 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
         collaboration_page(),
         ai_page(cx),
         network_page(),
+        storage_page(),
         developer_page(cx),
     ]
 }
@@ -9823,6 +9825,29 @@ fn ai_page(cx: &App) -> SettingsPage {
             edit_prediction_language_settings_section(),
             edit_prediction_display_sub_section(),
         )
+        .into(),
+    }
+}
+
+fn storage_page() -> SettingsPage {
+    SettingsPage {
+        title: "Storage",
+        items: vec![
+            SettingsPageItem::SectionHeader("Storage"),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "Storage".into(),
+                r#type: Default::default(),
+                json_path: Some("storage"),
+                description: Some(
+                    "Inspect disk usage and clear leftover thread database pages, voice models, caches, logs and temporary files."
+                        .into(),
+                ),
+                search_aliases: &["disk", "space", "cleanup", "vacuum", "threads.db", "cache"],
+                in_json: true,
+                files: USER,
+                render: render_storage_settings_page,
+            }),
+        ]
         .into(),
     }
 }

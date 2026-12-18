@@ -1193,6 +1193,11 @@ impl TerminalOutputSelection {
 }
 
 fn select_terminal_output_lines(output: &str, selection: TerminalOutputSelection) -> String {
+    let tail = |tail_lines: usize| {
+        let mut lines = output.lines().rev().take(tail_lines).collect::<Vec<_>>();
+        lines.reverse();
+        lines.join("\n")
+    };
     match (selection.head_lines, selection.tail_lines) {
         (None, None) => output.to_string(),
         (Some(head_lines), None) => output
@@ -1200,22 +1205,14 @@ fn select_terminal_output_lines(output: &str, selection: TerminalOutputSelection
             .take(head_lines)
             .collect::<Vec<_>>()
             .join("\n"),
-        (None, Some(tail_lines)) => {
-            let lines = output.lines().collect::<Vec<_>>();
-            let start = lines.len().saturating_sub(tail_lines);
-            lines[start..].join("\n")
-        }
+        (None, Some(tail_lines)) => tail(tail_lines),
         (Some(head_lines), Some(tail_lines)) => {
-            let lines = output.lines().collect::<Vec<_>>();
-            let head = lines
-                .iter()
+            let head = output
+                .lines()
                 .take(head_lines)
-                .copied()
                 .collect::<Vec<_>>()
                 .join("\n");
-            let tail_start = lines.len().saturating_sub(tail_lines);
-            let tail = lines[tail_start..].join("\n");
-            format!("{head}\n\n{tail}")
+            format!("{head}\n\n{}", tail(tail_lines))
         }
     }
 }
@@ -1245,8 +1242,13 @@ fn process_content(
     user_stopped: bool,
     selection: TerminalOutputSelection,
 ) -> String {
-    let content = output.output.trim();
-    let content = select_terminal_output_lines(content, selection);
+    // Selection operates on untrimmed output so leading indentation and
+    // trailing blank lines survive; without a selection keep trimming.
+    let content = if selection.is_enabled() {
+        select_terminal_output_lines(&output.output, selection)
+    } else {
+        output.output.trim().to_string()
+    };
     let is_empty = content.is_empty();
 
     // On Windows, recognize the kernel-style diagnostics WSL prints when a
@@ -1924,6 +1926,22 @@ mod tests {
         assert!(result.contains("three"));
         assert!(!result.contains("one"));
         assert!(!result.contains("two"));
+    }
+
+    #[test]
+    fn test_contiguous_selection_keeps_indentation_and_blank_lines() {
+        let output = ProcessOutput::new("  first\nlast\n\n", false);
+        let result = process_content(
+            output,
+            "printf",
+            false,
+            false,
+            TerminalOutputSelection {
+                head_lines: Some(1),
+                tail_lines: Some(2),
+            },
+        );
+        assert!(result.contains("```\n  first\n\nlast\n\n```"), "{result}");
     }
 
     #[test]

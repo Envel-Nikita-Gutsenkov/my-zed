@@ -188,6 +188,8 @@ impl settings::Settings for AllLanguageModelSettings {
                                 &[],
                             ),
                             discover_models: value.discover_models.unwrap_or(false),
+                            api_key: value.api_key,
+                            api_key_env: value.api_key_env,
                         },
                     )
                 })

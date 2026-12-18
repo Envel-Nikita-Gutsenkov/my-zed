@@ -319,6 +319,45 @@ impl SupervisorSettings {
             .any(|pattern| model_id.contains(&pattern.to_lowercase()))
     }
 
+    /// Adds an exact model id to `pinned_models`, keeping any existing
+    /// patterns. An exact id is used rather than a pattern so that a manually
+    /// entered model the CLI does not list is matched only by itself.
+    pub fn with_pinned_model(&self, model_id: &str) -> Vec<String> {
+        let mut next = self.pinned_models.clone();
+        if !next
+            .iter()
+            .any(|pattern| pattern.eq_ignore_ascii_case(model_id))
+        {
+            next.push(model_id.to_string());
+        }
+        next
+    }
+
+    /// Removes a pinned entry that the CLI does not report, matching the entry
+    /// exactly so that broad patterns covering discovered models are left alone.
+    pub fn with_pinned_model_removed(&self, model_id: &str) -> Vec<String> {
+        self.pinned_models
+            .iter()
+            .filter(|pattern| !pattern.eq_ignore_ascii_case(model_id))
+            .cloned()
+            .collect()
+    }
+
+    /// Pinned entries that match no model in `all_models`, usually exact ids
+    /// the CLI accepts but does not list.
+    pub fn unlisted_pinned_models(&self, all_models: &[String]) -> Vec<String> {
+        self.pinned_models
+            .iter()
+            .filter(|pattern| {
+                let pattern = pattern.to_lowercase();
+                !all_models
+                    .iter()
+                    .any(|model| model.to_lowercase().contains(&pattern))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Computes the next `pinned_models` list when starring or unstarring a
     /// model. Unpinning a model matched by a broad pattern (such as `claude`)
     /// expands that pattern into the exact ids of the models it still covers,

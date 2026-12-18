@@ -7683,6 +7683,19 @@ impl ThreadView {
             .filter(|cli| cli.available)
             .collect();
         let cached_models = agent::cached_cli_models(&active_cli);
+        // Model discovery is only triggered from the settings page, so a menu
+        // opened before that visit showed no models at all. Discovering on the
+        // first render keeps the menu useful without a detour through settings.
+        if cached_models.is_empty() && !agent::has_attempted_cli_models(&active_cli) {
+            let cli_command = active_cli.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn(async move { agent::refresh_cli_models(&cli_command) })
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
 
         let backend_name = match backend {
             agent_settings::SupervisorBackend::Auto => {
@@ -7862,11 +7875,29 @@ impl ThreadView {
                                         .iter()
                                         .any(|pattern| model_id.contains(&pattern.to_lowercase()))
                                 };
-                                let pinned_models: Vec<_> = cached_models
+                                let mut pinned_models: Vec<_> = cached_models
                                     .iter()
                                     .filter(|model_id| is_pinned(model_id))
                                     .cloned()
                                     .collect();
+                                // Pinned ids that the CLI does not advertise stay
+                                // selectable: some providers accept exact model
+                                // names in chat but omit them from the listing.
+                                let unlisted_pinned: Vec<String> = pinned_patterns
+                                    .iter()
+                                    .filter(|pattern| {
+                                        let pattern = pattern.to_lowercase();
+                                        !cached_models.iter().any(|model_id| {
+                                            model_id.to_lowercase().contains(&pattern)
+                                        })
+                                    })
+                                    .cloned()
+                                    .collect();
+                                for pattern in unlisted_pinned {
+                                    if !pinned_models.contains(&pattern) {
+                                        pinned_models.push(pattern);
+                                    }
+                                }
                                 let unpinned_models: Vec<_> = cached_models
                                     .iter()
                                     .filter(|model_id| !is_pinned(model_id))

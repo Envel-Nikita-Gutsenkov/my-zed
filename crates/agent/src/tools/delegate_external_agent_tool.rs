@@ -145,16 +145,18 @@ pub fn refresh_cli_models(cli_command: &str) -> Vec<String> {
         return Vec::new();
     };
 
-    let subcommand = match binary.as_str() {
-        "agy" | "opencode" => Some("models"),
-        _ => None,
+    let args: &[&str] = match binary.as_str() {
+        "agy" | "opencode" => &["models"],
+        // `commandcode --list-models` prints the whole catalogue, grouped by
+        // vendor. Without it the supervisor model menu stayed empty on a
+        // machine whose only installed CLI was Command Code.
+        "commandcode" | "command-code" => &["--list-models"],
+        _ => return Vec::new(),
     };
-    let Some(subcommand) = subcommand else {
-        return Vec::new();
-    };
+    let grouped = matches!(binary.as_str(), "commandcode" | "command-code");
 
     let mut cmd = util::command::new_std_command(&executable);
-    cmd.arg(subcommand)
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -163,7 +165,7 @@ pub fn refresh_cli_models(cli_command: &str) -> Vec<String> {
         return Vec::new();
     };
 
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -193,7 +195,11 @@ pub fn refresh_cli_models(cli_command: &str) -> Vec<String> {
         log::debug!("failed to read model discovery output: {error}");
     }
     let stdout = String::from_utf8_lossy(&stdout_buf);
-    let models = parse_models_list(&stdout);
+    let models = if grouped {
+        parse_grouped_models_list(&stdout)
+    } else {
+        parse_models_list(&stdout)
+    };
     if !models.is_empty() {
         CLI_MODELS_CACHE.lock().insert(binary, models.clone());
     }
@@ -201,8 +207,25 @@ pub fn refresh_cli_models(cli_command: &str) -> Vec<String> {
 }
 
 fn parse_models_list(stdout: &str) -> Vec<String> {
+    collect_models(stdout.lines(), false)
+}
+
+/// Parses a catalogue that groups models under vendor headings, as
+/// `commandcode --list-models` does: headings such as `Open Source` or
+/// `Anthropic`, each followed by `<model_id>   <description>` entries.
+///
+/// A heading has no separator character in its first word, while every model id
+/// in this format has at least one, which keeps headings out of the list.
+fn parse_grouped_models_list(stdout: &str) -> Vec<String> {
+    collect_models(stdout.lines(), true)
+}
+
+fn collect_models<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    require_separator: bool,
+) -> Vec<String> {
     let mut models = Vec::new();
-    for line in stdout.lines() {
+    for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty()
             || trimmed.starts_with("Fetching")
@@ -228,6 +251,9 @@ fn parse_models_list(stdout: &str) -> Vec<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
         {
+            continue;
+        }
+        if require_separator && !model_id.contains(['-', '_', '.', '/', ':']) {
             continue;
         }
         if !models.iter().any(|existing| existing == model_id) {
@@ -1341,6 +1367,22 @@ mod tests {
                 "gemini-4-hydrogen-high",
                 "opencode/beam-free",
                 "opencode/claude-haiku-5-5",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_grouped_models_list_skips_vendor_headings() {
+        let models = parse_grouped_models_list(
+            "Available models  ·  112 models\n\nOpen Source\n\ndeepseek/deepseek-v4.1-flash            V4.1 reasoning (default)\nxiaomi/mimo-v2.6-flash                 efficient multimodal coding\nrecursive/flint-v1.1:free              FREE open-weight MoE\n\nAnthropic\n\nclaude-sonnet-5-5                       best combo of speed & intelligence\n",
+        );
+        assert_eq!(
+            models,
+            vec![
+                "deepseek/deepseek-v4.1-flash",
+                "xiaomi/mimo-v2.6-flash",
+                "recursive/flint-v1.1:free",
+                "claude-sonnet-5-5",
             ]
         );
     }

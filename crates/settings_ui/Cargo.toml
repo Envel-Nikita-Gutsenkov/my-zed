@@ -86,6 +86,7 @@ pretty_assertions.workspace = true
 project = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 settings = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
 workspace = { workspace = true, features = ["test-support"] }
 
 [package.metadata.cargo-shear]

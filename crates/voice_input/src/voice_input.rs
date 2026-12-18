@@ -37,7 +37,9 @@ pub use downloads::{
     is_any_downloading, start as start_model_download, start_whisper_install,
     status as model_download_status, whisper_binary_ready, whisper_install_status,
 };
-pub use local::{DownloadProgress, ensure_model, models_dir as local_models_dir, transcribe_local};
+pub use local::{
+    DownloadProgress, ensure_model, models_dir as local_models_dir, prewarm_local, transcribe_local,
+};
 pub use recorder::{
     AutoStopReason, InputDeviceInfo, Recorder, auto_stop_reason, input_devices, is_too_short,
 };
@@ -64,8 +66,8 @@ pub fn model_is_downloaded(settings: &VoiceInputSettings, model: &LocalModelDef)
 }
 
 pub use wav::{
-    TARGET_SAMPLE_RATE, encode_live_chunk, encode_wav, live_split_point, split_and_encode,
-    split_mono_and_encode, to_transcription_wav, wav_duration,
+    TARGET_SAMPLE_RATE, contains_audible_speech, encode_live_chunk, encode_wav, live_split_point,
+    split_and_encode, split_mono_and_encode, to_transcription_wav, wav_duration,
 };
 
 /// Registers voice input settings with the settings store.

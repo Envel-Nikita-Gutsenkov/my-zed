@@ -305,11 +305,34 @@ pub(crate) fn render_supervisor_settings_page(
                         .child(SettingsSectionHeader::new("Quick Pick Models"))
                         .child(
                             Label::new(
-                                "Starred models appear at the top of the in-chat supervisor model menu, however many models the CLI reports. Settings entries match case-insensitively as substrings of the model id.",
+                                "Starred models appear at the top of the in-chat supervisor model menu, however many models the CLI reports. Entries match case-insensitively as substrings of the model id. Add a model id by hand to keep one the CLI does not list.",
                             )
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                         )
+                        .child({
+                            let settings_for_add = settings.clone();
+                            SettingsInputField::new("supervisor-add-model-input")
+                                .with_placeholder("Add a model id or substring (e.g. mimo)…")
+                                .tab_index(0)
+                                .with_buffer_font()
+                                .display_clear_button()
+                                .display_confirm_button()
+                                .clear_on_confirm()
+                                .on_confirm(move |model_id, _window, cx| {
+                                    let Some(model_id) = model_id else {
+                                        return;
+                                    };
+                                    let model_id = model_id.trim();
+                                    if model_id.is_empty() {
+                                        return;
+                                    }
+                                    let next = settings_for_add.with_pinned_model(model_id);
+                                    update_supervisor_settings(cx, move |supervisor| {
+                                        supervisor.pinned_models = Some(next);
+                                    });
+                                })
+                        })
                         .child(
                             v_flex()
                                 .id("supervisor-quick-pick-models")
@@ -370,7 +393,49 @@ pub(crate) fn render_supervisor_settings_page(
                                                     .size(LabelSize::Small),
                                             )
                                     },
-                                )),
+                                ))
+                                .children({
+                                    let unlisted = settings.unlisted_pinned_models(&cached_models);
+                                    unlisted.into_iter().enumerate().map(|(index, model_id)| {
+                                        let settings_for_remove = settings.clone();
+                                        let model_for_remove = model_id.clone();
+                                        h_flex()
+                                            .gap_2()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .hover(|style| {
+                                                style.bg(cx.theme().colors().element_hover)
+                                            })
+                                            .child(
+                                                IconButton::new(
+                                                    format!("supervisor-unpin-unlisted-{index}"),
+                                                    IconName::StarFilled,
+                                                )
+                                                .icon_size(IconSize::Small)
+                                                .icon_color(Color::Accent)
+                                                .tooltip(Tooltip::text(
+                                                    "Remove from the quick picker",
+                                                ))
+                                                .on_click(move |_, _window, cx| {
+                                                    let next = settings_for_remove
+                                                        .with_pinned_model_removed(&model_for_remove);
+                                                    update_supervisor_settings(
+                                                        cx,
+                                                        move |supervisor| {
+                                                            supervisor.pinned_models = Some(next);
+                                                        },
+                                                    );
+                                                }),
+                                            )
+                                            .child(Label::new(model_id).size(LabelSize::Small))
+                                            .child(
+                                                Label::new("added manually, not listed by the CLI")
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted),
+                                            )
+                                    })
+                                }),
                         ),
                 )
                 .child(

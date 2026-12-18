@@ -2969,6 +2969,148 @@
         ],
       },
 
+      "Synthetic": {
+        "api_url": "https://api.synthetic.new/v1",
+        // Synthetic (synthetic.new) is an OpenAI-compatible gateway whose
+        // catalog changes often, so discovered models fill in the rest. The
+        // `syn:*` ids are plan-metered aliases of the `hf:*` models.
+        "discover_models": true,
+        "available_models": [
+          {
+            "name": "syn:large:text",
+            "display_name": "Synthetic Large (text)",
+            "max_tokens": 524288,
+            "max_output_tokens": 65536,
+            "reasoning_effort": "low",
+            "reasoning_effort_off": "none",
+            "capabilities": {
+              "tools": true,
+              "images": true,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": false,
+              "chat_completions": true,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
+            },
+          },
+          {
+            "name": "syn:large:vision",
+            "display_name": "Synthetic Large (vision)",
+            "max_tokens": 524288,
+            "max_output_tokens": 65536,
+            "reasoning_effort": "low",
+            "capabilities": {
+              "tools": true,
+              "images": true,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": false,
+              "chat_completions": true,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
+            },
+          },
+          {
+            "name": "syn:small:text",
+            "display_name": "Synthetic Small (text)",
+            "max_tokens": 196608,
+            "max_output_tokens": 65536,
+            "reasoning_effort": "low",
+            "reasoning_effort_off": "none",
+            "capabilities": {
+              "tools": true,
+              "images": false,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": false,
+              "chat_completions": true,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
+            },
+          },
+          {
+            "name": "syn:small:vision",
+            "display_name": "Synthetic Small (vision)",
+            "max_tokens": 1024000,
+            "max_output_tokens": 65536,
+            "reasoning_effort": "low",
+            "capabilities": {
+              "tools": true,
+              "images": true,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": false,
+              "chat_completions": true,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
+            },
+          },
+          {
+            "name": "hf:zai-org/GLM-5.3-Flash",
+            "display_name": "GLM 5.3 Flash (Synthetic)",
+            "max_tokens": 524288,
+            "max_output_tokens": 65536,
+            "reasoning_effort": "low",
+            "capabilities": {
+              "tools": true,
+              "images": true,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": false,
+              "chat_completions": true,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
+            },
+          },
+          {
+            "name": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "display_name": "DeepSeek V4.1 Flash (Synthetic)",
+            "max_tokens": 524288,
+            "max_output_tokens": 65536,
+            "reasoning_effort": "low",
+            "reasoning_effort_off": "none",
+            "capabilities": {
+              "tools": true,
+              "images": true,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": false,
+              "chat_completions": true,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
+            },
+          },
+          {
+            "name": "hf:moonshotai/Kimi-K3.1-Pro",
+            "display_name": "Kimi K3.1 Pro (Synthetic)",
+            "max_tokens": 524288,
+            "max_output_tokens": 65536,
+            "reasoning_effort": "low",
+            "capabilities": {
+              "tools": true,
+              "images": true,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": false,
+              "chat_completions": true,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
+            },
+          },
+          {
+            "name": "hf:openai/gpt-oss-120b",
+            "display_name": "GPT-OSS 120B (Synthetic)",
+            "max_tokens": 131072,
+            "max_output_tokens": 65536,
+            "reasoning_effort": "low",
+            "reasoning_effort_off": "none",
+            "capabilities": {
+              "tools": true,
+              "images": false,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": false,
+              "chat_completions": true,
+              "interleaved_reasoning": false,
+              "max_tokens_parameter": false,
+            },
+          },
+        ],
+      },
+
       "Cline": {
         "api_url": "https://api.cline.bot/api/v1",
         "custom_headers": {
@@ -3380,6 +3522,44 @@
   //
   // Example: {"log": {"client": "warn"}}
   "log": {},
+
+  // Storage inspection and cleanup for files my-zed accumulates over time.
+  //
+  // Automatic cleanup is off by default: nothing is deleted in the background
+  // until `auto_cleanup_enabled` is turned on. Manual actions on the Storage
+  // settings page always use the category toggles below.
+  "storage": {
+    // Run selected cleanup categories periodically in the background.
+    // Default: false (manual cleanup only)
+    "auto_cleanup_enabled": false,
+    // Hours between automatic cleanup runs after the first one.
+    // Set to 0 to run only once when enabled. Default: 6
+    "auto_cleanup_interval_hours": 6,
+    // Compact threads.db whenever cleanup runs.
+    // Default: false
+    "compact_threads_database": false,
+    // Delete old threads.db backup copies, keeping the newest recent backup.
+    // Default: true
+    "cleanup_migration_backups": true,
+    // Delete hang traces older than 14 days.
+    // Default: true
+    "cleanup_hang_traces": true,
+    // Delete crash reports older than 14 days.
+    // Default: true
+    "cleanup_crash_reports": true,
+    // Delete audio files left in the data directory by older builds.
+    // Default: true
+    "cleanup_legacy_voice_recordings": true,
+    // Delete downloaded update archives and extraction folders older than an hour.
+    // Default: true
+    "cleanup_update_artifacts": true,
+    // Trim Zed.log.old to its last 2000 lines. The live log is never touched.
+    // Default: true
+    "trim_rotated_log": true,
+    // Delete stale temporary WAV files left by interrupted transcription.
+    // Default: true
+    "cleanup_voice_temp_files": true,
+  },
 
   // Configuration for developer-oriented instrumentation tools that can be
   // toggled at runtime.
