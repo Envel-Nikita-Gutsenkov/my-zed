@@ -7354,6 +7354,108 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_auto_drain_sends_queued_messages_one_at_a_time(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(language_model::init);
+        let connection = StubAgentConnection::new().with_receipt_submissions(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        set_auto_continue(&thread_view, true, cx);
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running");
+        });
+        thread_view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["first queued".into()], vec![], window, cx);
+            view.add_to_queue(vec!["second queued".into()], vec![], window, cx);
+        });
+        let finish_first = connection.defer_next_receipt_response();
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new()
+                            .stop_reason(acp_v2::StopReason::EndTurn),
+                    ),
+                    cx,
+                )
+                .expect("idle");
+        });
+        cx.run_until_parked();
+
+        thread_view.read_with(cx, |view, _| {
+            assert_eq!(view.message_queue.len(), 1, "second message must stay queued");
+        });
+        assert_eq!(
+            connection.take_receipt_prompt(),
+            Some(vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                "first queued"
+            ))])
+        );
+        assert!(
+            connection.take_cancel_calls().is_empty(),
+            "auto-drain must not cancel the thread while dispatching"
+        );
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.has_pending_submissions());
+            let recoverable = thread.recoverable_submissions().collect::<Vec<_>>();
+            assert_eq!(recoverable.len(), 1);
+            assert!(recoverable
+                .iter()
+                .all(|(_, record)| matches!(record.state, acp_thread::SubmissionState::Pending)));
+        });
+
+        finish_first
+            .send(Ok(acp_v2::PromptResponse::new("first")))
+            .expect("pending receipt");
+        cx.run_until_parked();
+
+        let finish_second = connection.defer_next_receipt_response();
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running");
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new()
+                            .stop_reason(acp_v2::StopReason::EndTurn),
+                    ),
+                    cx,
+                )
+                .expect("idle");
+        });
+        cx.run_until_parked();
+
+        thread_view.read_with(cx, |view, _| {
+            assert!(view.message_queue.is_empty());
+        });
+        assert_eq!(
+            connection.take_receipt_prompt(),
+            Some(vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                "second queued"
+            ))])
+        );
+        assert!(connection.take_cancel_calls().is_empty());
+        finish_second
+            .send(Ok(acp_v2::PromptResponse::new("second")))
+            .expect("pending receipt");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
     async fn test_reported_subagent_failure_is_scoped_to_its_view(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);

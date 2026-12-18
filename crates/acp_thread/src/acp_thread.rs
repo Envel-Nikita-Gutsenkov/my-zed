@@ -4664,6 +4664,10 @@ impl AcpThread {
         self.submissions.has_unsettled()
     }
 
+    pub fn has_pending_submissions(&self) -> bool {
+        self.submissions.has_pending()
+    }
+
     pub fn recoverable_submissions(
         &self,
     ) -> impl Iterator<Item = (SubmissionId, &SubmissionRecord)> {

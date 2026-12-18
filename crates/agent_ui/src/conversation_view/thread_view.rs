@@ -3348,6 +3348,7 @@ impl ThreadView {
         let thread = self.thread.read(cx);
         if thread.foreground_activity() != ForegroundActivity::Idle
             || thread.status() == ThreadStatus::Generating
+            || (thread.uses_reported_activity() && thread.has_pending_submissions())
         {
             return false;
         }
@@ -3377,7 +3378,9 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle
+        let thread = self.thread.read(cx);
+        if thread.foreground_activity() != ForegroundActivity::Idle
+            || (thread.uses_reported_activity() && thread.has_pending_submissions())
             || self.is_loading_contents
         {
             return false;
@@ -3454,7 +3457,19 @@ impl ThreadView {
             })
             .is_some();
 
-        let cancelled = self.thread.update(cx, |thread, cx| thread.cancel(cx));
+        // Only interrupt work that is actually in progress. Automatic dispatch runs
+        // after the previous turn already stopped, where cancelling would be a no-op
+        // at best and can withdraw other pending submissions at worst.
+        let should_cancel = {
+            let thread = self.thread.read(cx);
+            thread.status() == ThreadStatus::Generating
+                || thread.foreground_activity() != ForegroundActivity::Idle
+        };
+        let cancelled = if should_cancel {
+            self.thread.update(cx, |thread, cx| thread.cancel(cx))
+        } else {
+            Task::ready(Ok(()))
+        };
 
         let workspace = self.workspace.clone();
 
