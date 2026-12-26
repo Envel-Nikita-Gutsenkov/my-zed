@@ -155,6 +155,10 @@ pub(crate) enum ThreadError {
         message: SharedString,
     },
     MaxOutputTokens,
+    TokenLimitReached {
+        used: u64,
+        limit: u64,
+    },
     NoModelSelected,
     ApiError {
         provider: SharedString,
@@ -807,6 +811,7 @@ impl ConversationView {
             return;
         }
         self.auto_continue_pending = true;
+        let session_id = session_id.clone();
 
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -814,6 +819,11 @@ impl ConversationView {
                 .await;
             this.update(cx, |this, cx| {
                 this.auto_continue_pending = false;
+                if let Some(active) = this.thread_view(&session_id)
+                    && active.update(cx, |active, cx| active.enforce_token_limit(cx))
+                {
+                    return;
+                }
                 thread.update(cx, |thread, cx| {
                     if thread.status() != ThreadStatus::Generating {
                         thread.send(
@@ -6810,6 +6820,76 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_token_limit_stops_active_generation_and_queue(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_receipt_submissions(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+
+        set_auto_continue(&thread_view, true, cx);
+        let root_thread_id = thread_view.read_with(cx, |view, _| view.root_thread_id);
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.set_token_limit(root_thread_id, Some(100), cx);
+            });
+        });
+
+        thread_view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["queued".into()], vec![], window, cx);
+        });
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running");
+        });
+        cx.run_until_parked();
+
+        thread.update(cx, |thread, cx| {
+            thread.update_usage(acp_v2::UsageUpdate::new(100, 100), cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(connection.take_cancel_calls().len(), 1);
+        assert!(connection.take_receipt_prompt().is_none());
+        thread_view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.thread_error,
+                Some(ThreadError::TokenLimitReached {
+                    used: 100,
+                    limit: 100
+                })
+            ));
+            assert_eq!(view.message_queue.len(), 1);
+        });
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
+                    ),
+                    cx,
+                )
+                .expect("idle");
+        });
+        cx.run_until_parked();
+        assert!(connection.take_receipt_prompt().is_none());
+        thread_view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.thread_error,
+                Some(ThreadError::TokenLimitReached { .. })
+            ));
+            assert_eq!(view.message_queue.len(), 1);
+        });
+    }
+
+    #[gpui::test]
     async fn test_reported_error_after_acceptance_pauses_queue(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(language_model::init);
@@ -7383,8 +7463,7 @@ pub(crate) mod tests {
             thread
                 .update_session_state(
                     acp_v2::StateUpdate::Idle(
-                        acp_v2::IdleStateUpdate::new()
-                            .stop_reason(acp_v2::StopReason::EndTurn),
+                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
                     ),
                     cx,
                 )
@@ -7393,7 +7472,11 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         thread_view.read_with(cx, |view, _| {
-            assert_eq!(view.message_queue.len(), 1, "second message must stay queued");
+            assert_eq!(
+                view.message_queue.len(),
+                1,
+                "second message must stay queued"
+            );
         });
         assert_eq!(
             connection.take_receipt_prompt(),
@@ -7409,9 +7492,12 @@ pub(crate) mod tests {
             assert!(thread.has_pending_submissions());
             let recoverable = thread.recoverable_submissions().collect::<Vec<_>>();
             assert_eq!(recoverable.len(), 1);
-            assert!(recoverable
-                .iter()
-                .all(|(_, record)| matches!(record.state, acp_thread::SubmissionState::Pending)));
+            assert!(
+                recoverable.iter().all(|(_, record)| matches!(
+                    record.state,
+                    acp_thread::SubmissionState::Pending
+                ))
+            );
         });
 
         finish_first
@@ -7430,8 +7516,7 @@ pub(crate) mod tests {
             thread
                 .update_session_state(
                     acp_v2::StateUpdate::Idle(
-                        acp_v2::IdleStateUpdate::new()
-                            .stop_reason(acp_v2::StopReason::EndTurn),
+                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
                     ),
                     cx,
                 )
@@ -7451,6 +7536,111 @@ pub(crate) mod tests {
         assert!(connection.take_cancel_calls().is_empty());
         finish_second
             .send(Ok(acp_v2::PromptResponse::new("second")))
+            .expect("pending receipt");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_send_now_cancellation_does_not_strand_remaining_queue(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(language_model::init);
+        let connection = StubAgentConnection::new().with_receipt_submissions(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        set_auto_continue(&thread_view, true, cx);
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running");
+        });
+
+        let finish_send_now = connection.defer_next_receipt_response();
+        thread_view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["send now".into()], vec![], window, cx);
+            view.add_to_queue(vec!["after send now".into()], vec![], window, cx);
+            let id = view.message_queue.first_id().expect("queued send now");
+            view.send_queued_message_now(id, window, cx);
+        });
+
+        // The cancellation completes while the replacement message is still
+        // loading its contents. Its Stopped event must be absorbed here, not
+        // on the replacement turn's completion.
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::Cancelled),
+                    ),
+                    cx,
+                )
+                .expect("cancelled");
+        });
+        cx.run_until_parked();
+
+        thread_view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.message_queue.len(),
+                1,
+                "remaining message stays queued"
+            );
+        });
+        assert_eq!(
+            connection.take_receipt_prompt(),
+            Some(vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                "send now"
+            ))])
+        );
+        assert_eq!(connection.take_cancel_calls().len(), 1);
+
+        finish_send_now
+            .send(Ok(acp_v2::PromptResponse::new("send now done")))
+            .expect("pending receipt");
+        cx.run_until_parked();
+
+        let finish_after = connection.defer_next_receipt_response();
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running");
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::EndTurn),
+                    ),
+                    cx,
+                )
+                .expect("idle");
+        });
+        cx.run_until_parked();
+
+        thread_view.read_with(cx, |view, _| {
+            assert!(
+                view.message_queue.is_empty(),
+                "queue drains after send now turn"
+            );
+        });
+        assert_eq!(
+            connection.take_receipt_prompt(),
+            Some(vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                "after send now"
+            ))])
+        );
+        assert!(
+            connection.take_cancel_calls().is_empty(),
+            "auto-drain after send now must not cancel"
+        );
+        finish_after
+            .send(Ok(acp_v2::PromptResponse::new("after done")))
             .expect("pending receipt");
         cx.run_until_parked();
     }
@@ -22495,6 +22685,109 @@ pub(crate) mod tests {
         assert!(
             result.unwrap_err().to_string().contains("not supported"),
             "Error message should indicate that closing is not supported"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reject_all_requires_confirmation(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/project",
+            json!({
+                "file.txt": "original content"
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+        let conversation_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(StubAgentServer::new(StubAgentConnection::new())),
+                    connection_store,
+                    Agent::Custom { id: "Test".into() },
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project.clone(),
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        add_to_workspace(conversation_view.clone(), cx);
+
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
+        let buffer = project
+            .update(cx, |project, cx| {
+                let path = project.find_project_path("file.txt", cx).unwrap();
+                project.open_buffer(path, cx)
+            })
+            .await
+            .unwrap();
+        cx.update(|_, cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer.set_text("edited by agent", cx);
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            action_log.read_with(cx, |log, cx| log.changed_buffers(cx).count()),
+            1
+        );
+
+        thread_view.update_in(cx, |view, window, cx| {
+            view.reject_all(&RejectAll, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        assert_eq!(
+            action_log.read_with(cx, |log, cx| log.changed_buffers(cx).count()),
+            1,
+            "rejecting must wait for confirmation"
+        );
+
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(
+            action_log.read_with(cx, |log, cx| log.changed_buffers(cx).count()),
+            1,
+            "cancelling must keep the changes"
+        );
+
+        thread_view.update_in(cx, |view, window, cx| {
+            view.reject_all(&RejectAll, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Reject All");
+        cx.run_until_parked();
+        assert_eq!(
+            action_log.read_with(cx, |log, cx| log.changed_buffers(cx).count()),
+            0,
+            "confirming must reject all changes"
+        );
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "original content"
         );
     }
 

@@ -15,9 +15,8 @@ use crate::{
     pages::{
         open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
         render_llm_providers_page, render_mcp_servers_page, render_sandbox_settings_page,
-        render_skills_setup_page, render_storage_settings_page,
-        render_supervisor_settings_page, render_tool_permissions_setup_page,
-        render_voice_input_page,
+        render_skills_setup_page, render_storage_settings_page, render_supervisor_settings_page,
+        render_tool_permissions_setup_page, render_voice_input_page,
     },
 };
 

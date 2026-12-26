@@ -17,8 +17,22 @@ pub use session_notice::*;
 pub use terminal_tool_header::*;
 pub use undo_reject_toast::*;
 
-use gpui::{App, ElementId, SharedString};
+use gpui::{App, ElementId, PromptLevel, SharedString, Window};
 use ui::{ButtonLike, IconButton, TintColor, prelude::*};
+
+pub(crate) fn confirm_reject_all(
+    window: &mut Window,
+    cx: &mut App,
+) -> impl Future<Output = bool> + use<> {
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        "Reject all changes?",
+        Some("This reverts all agent edits and deletes any files the agent created."),
+        &["Reject All", "Cancel"],
+        cx,
+    );
+    async move { matches!(answer.await, Ok(0)) }
+}
 
 pub(crate) fn fast_mode_button(id: impl Into<ElementId>, enabled: bool, cx: &App) -> IconButton {
     let (icon, color) = if enabled {

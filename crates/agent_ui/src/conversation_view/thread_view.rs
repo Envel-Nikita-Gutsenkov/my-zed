@@ -801,6 +801,7 @@ pub struct ThreadView {
     pub(super) thread_error: Option<ThreadError>,
     pub thread_error_markdown: Option<Entity<Markdown>>,
     pub token_limit_callout_dismissed: bool,
+    check_token_limit_handled: bool,
     pub last_token_limit_telemetry: Option<acp_thread::TokenUsageRatio>,
     thread_feedback: ThreadFeedbackState,
     pub list_state: ListState,
@@ -1371,6 +1372,7 @@ impl ThreadView {
             thread_error: None,
             thread_error_markdown: None,
             token_limit_callout_dismissed: false,
+            check_token_limit_handled: false,
             last_token_limit_telemetry: None,
             thread_feedback: Default::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
@@ -2204,27 +2206,26 @@ impl ThreadView {
                 activity_generation,
                 output_tokens,
             } => {
-                if self.thread.read(cx).activity_generation() != activity_generation {
-                    return;
-                }
-                if self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle {
-                    self.sync_reported_activity(cx);
-                }
-                if let Some(tokens) = &mut self.turn_fields.turn_tokens {
-                    *tokens += output_tokens;
+                if self.thread.read(cx).activity_generation() == activity_generation {
+                    if self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle {
+                        self.sync_reported_activity(cx);
+                    }
+                    if let Some(tokens) = &mut self.turn_fields.turn_tokens {
+                        *tokens += output_tokens;
+                    }
                 }
             }
             OutputTokensUpdate::Snapshot {
                 activity_generation,
                 ..
             } => {
-                if self.thread.read(cx).activity_generation() != activity_generation {
-                    return;
+                if self.thread.read(cx).activity_generation() == activity_generation {
+                    self.sync_reported_activity(cx);
                 }
-                self.sync_reported_activity(cx);
             }
         }
         self.emit_token_limit_telemetry_if_needed(cx);
+        self.enforce_token_limit(cx);
     }
 
     fn emit_token_limit_telemetry_if_needed(&mut self, cx: &App) {
@@ -2286,27 +2287,15 @@ impl ThreadView {
             );
             return;
         }
-        let thread = &self.thread;
-
         if self.is_loading_contents {
             return;
         }
 
-        if let Some(limit) = self.token_limit(cx) {
-            let used = self.token_limit_used(cx);
-            if used >= limit {
-                self.handle_thread_error(
-                    anyhow!(
-                        "This chat reached its token limit ({} of {}). Click the token budget indicator to change the limit or start a new chat.",
-                        format_tokens(used),
-                        format_tokens(limit)
-                    ),
-                    cx,
-                );
-                return;
-            }
+        if self.enforce_token_limit(cx) {
+            return;
         }
 
+        let thread = &self.thread;
         let message_editor = self.message_editor.clone();
 
         let is_editor_empty = message_editor.read(cx).is_empty(cx);
@@ -2452,6 +2441,9 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.enforce_token_limit(cx) {
+            return;
+        }
         // Sending clears the composer, so it no longer belongs to a dictation
         // still being transcribed: bump the generation to keep that text out, and
         // drop the take so a stale spinner or retry cannot resurface it later.
@@ -2532,6 +2524,10 @@ impl ThreadView {
             let Some((contents, tracked_buffers)) = contents_task.await? else {
                 return Ok(());
             };
+
+            if this.update(cx, |this, cx| this.enforce_token_limit(cx))? {
+                return Ok(());
+            }
 
             let uses_reported_activity =
                 thread.read_with(cx, |thread, _| thread.uses_reported_activity())?;
@@ -2684,16 +2680,18 @@ impl ThreadView {
             );
             return;
         }
-        let thread = &self.thread;
-
         if self.is_loading_contents {
+            return;
+        }
+
+        if self.enforce_token_limit(cx) {
             return;
         }
 
         cx.emit(AcpThreadViewEvent::Interacted);
 
         let message_editor = self.message_editor.clone();
-        if thread.read(cx).status() == ThreadStatus::Idle {
+        if self.thread.read(cx).status() == ThreadStatus::Idle {
             self.send_impl(message_editor, window, cx);
             return;
         }
@@ -2733,6 +2731,10 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         let error = error.into();
+        let error = match self.token_limit_exceeded(cx) {
+            Some((used, limit)) => ThreadError::TokenLimitReached { used, limit },
+            None => error,
+        };
         self.emit_thread_error_telemetry(&error, cx);
         let retryable = is_auto_retryable_thread_error(&error);
         self.thread_error = Some(error);
@@ -2757,9 +2759,7 @@ impl ThreadView {
         self.auto_retry_attempt = self.auto_retry_attempt.saturating_add(1);
         let attempt = self.auto_retry_attempt;
         let delay = auto_retry_delay(attempt);
-        log::info!(
-            "Auto mode: retrying interrupted request in {delay:?} (attempt {attempt})"
-        );
+        log::info!("Auto mode: retrying interrupted request in {delay:?} (attempt {attempt})");
         self._auto_retry_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             this.update(cx, |this, cx| {
@@ -2773,6 +2773,7 @@ impl ThreadView {
                 if !retryable
                     || matches!(this.thread.read(cx).status(), ThreadStatus::Generating)
                     || !this.thread.read(cx).can_retry(cx)
+                    || this.enforce_token_limit(cx)
                 {
                     return;
                 }
@@ -2863,6 +2864,16 @@ impl ThreadView {
                     None,
                     "Model reached its maximum output length.".into(),
                 ),
+                ThreadError::TokenLimitReached { used, limit } => (
+                    "token_limit_reached",
+                    None,
+                    format!(
+                        "Chat reached its token limit ({} of {}).",
+                        format_tokens(*used),
+                        format_tokens(*limit)
+                    )
+                    .into(),
+                ),
                 ThreadError::NoModelSelected => {
                     ("no_model_selected", None, "No model selected.".into())
                 }
@@ -2943,6 +2954,9 @@ impl ThreadView {
     }
 
     pub fn retry_generation(&mut self, cx: &mut Context<Self>) {
+        if self.enforce_token_limit(cx) {
+            return;
+        }
         self.thread_error.take();
 
         let thread = &self.thread;
@@ -2983,6 +2997,9 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         if self.is_loading_contents || !self.can_edit_user_message(entry_ix, cx) {
+            return;
+        }
+        if self.enforce_token_limit(cx) {
             return;
         }
         let thread = self.thread.clone();
@@ -3345,6 +3362,9 @@ impl ThreadView {
         if self.message_queue.is_empty() {
             return false;
         }
+        if self.enforce_token_limit(cx) {
+            return false;
+        }
         let thread = self.thread.read(cx);
         if thread.foreground_activity() != ForegroundActivity::Idle
             || thread.status() == ThreadStatus::Generating
@@ -3381,8 +3401,20 @@ impl ThreadView {
         let thread = self.thread.read(cx);
         if thread.foreground_activity() != ForegroundActivity::Idle
             || (thread.uses_reported_activity() && thread.has_pending_submissions())
-            || self.is_loading_contents
         {
+            return false;
+        }
+        // The Stopped event from a cancellation we initiated can arrive while
+        // the message that triggered it is still loading its contents. Absorb
+        // it before the loading guard so the next turn can still drain the
+        // queue. Nothing is dispatched for this cancelled turn.
+        if self.message_queue.absorb_cancellation() {
+            return false;
+        }
+        if self.is_loading_contents {
+            return false;
+        }
+        if self.enforce_token_limit(cx) {
             return false;
         }
         if let Some(id) = self
@@ -3410,6 +3442,9 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.enforce_token_limit(cx) {
+            return;
+        }
         if !self.validate_queued_entry(id, cx) {
             return;
         }
@@ -3429,6 +3464,13 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.enforce_token_limit(cx) {
+            self.message_queue.restore_after_failed_send(entry);
+            self.sync_queue_flag_to_native_thread(cx);
+            self.persist_queue(cx);
+            cx.notify();
+            return;
+        }
         self.sync_queue_flag_to_native_thread(cx);
         self.persist_queue(cx);
 
@@ -4150,25 +4192,37 @@ impl ThreadView {
         });
     }
 
-    pub fn reject_all(&mut self, _: &RejectAll, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reject_all(&mut self, _: &RejectAll, window: &mut Window, cx: &mut Context<Self>) {
         let thread = &self.thread;
         let telemetry = ActionLogTelemetry::from(thread.read(cx));
         let action_log = thread.read(cx).action_log().clone();
         let has_changes = action_log.read(cx).changed_buffers(cx).next().is_some();
-
-        action_log
-            .update(cx, |action_log, cx| {
-                action_log.reject_all_edits(Some(telemetry), cx)
-            })
-            .detach();
-
-        if has_changes {
-            if let Some(workspace) = self.workspace.upgrade() {
-                workspace.update(cx, |workspace, cx| {
-                    crate::ui::show_undo_reject_toast(workspace, action_log, cx);
-                });
-            }
+        if !has_changes {
+            return;
         }
+
+        let answer = crate::ui::confirm_reject_all(window, cx);
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |_this, cx| -> anyhow::Result<()> {
+            if !answer.await {
+                return Ok(());
+            }
+            cx.update(|_window, cx| {
+                action_log
+                    .update(cx, |action_log, cx| {
+                        action_log.reject_all_edits(Some(telemetry), cx)
+                    })
+                    .detach();
+
+                if let Some(workspace) = workspace.upgrade() {
+                    workspace.update(cx, |workspace, cx| {
+                        crate::ui::show_undo_reject_toast(workspace, action_log, cx);
+                    });
+                }
+            })?;
+            Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     pub fn undo_last_reject(
@@ -7478,6 +7532,48 @@ impl ThreadView {
             .and_then(|metadata| metadata.token_limit)
     }
 
+    fn token_limit_exceeded(&self, cx: &App) -> Option<(u64, u64)> {
+        let limit = self.token_limit(cx)?;
+        let used = self.token_limit_used(cx);
+        (used >= limit).then_some((used, limit))
+    }
+
+    /// Stops active work and blocks further sends, queue drains, retries and
+    /// auto-continue once this chat has spent its token budget.
+    pub(super) fn enforce_token_limit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((used, limit)) = self.token_limit_exceeded(cx) else {
+            self.check_token_limit_handled = false;
+            if matches!(
+                self.thread_error,
+                Some(ThreadError::TokenLimitReached { .. })
+            ) {
+                self.thread_error = None;
+                cx.notify();
+            }
+            return false;
+        };
+        self.message_queue.pause();
+        if !self.check_token_limit_handled {
+            self.check_token_limit_handled = true;
+            let should_cancel = {
+                let thread = self.thread.read(cx);
+                thread.status() == ThreadStatus::Generating
+                    || thread.foreground_activity() != ForegroundActivity::Idle
+            };
+            if should_cancel {
+                self.cancel_generation(cx);
+            }
+        }
+        if !matches!(
+            self.thread_error,
+            Some(ThreadError::TokenLimitReached { .. })
+        ) {
+            self.handle_thread_error(ThreadError::TokenLimitReached { used, limit }, cx);
+        }
+        cx.notify();
+        true
+    }
+
     /// Tokens already spent in this chat against the cumulative budget.
     ///
     /// Native threads track this exactly across requests and compaction. ACP
@@ -7485,7 +7581,10 @@ impl ThreadView {
     /// usage reported by the connection.
     fn token_limit_used(&self, cx: &App) -> u64 {
         if let Some(native_thread) = self.as_native_thread(cx) {
-            return native_thread.read(cx).cumulative_token_usage().total_tokens();
+            return native_thread
+                .read(cx)
+                .cumulative_token_usage()
+                .total_tokens();
         }
         self.thread
             .read(cx)
@@ -7493,11 +7592,7 @@ impl ThreadView {
             .map_or(0, |usage| usage.used_tokens)
     }
 
-    fn open_token_limit_modal(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_token_limit_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
@@ -7526,7 +7621,7 @@ impl ThreadView {
         };
         let tooltip = match limit {
             Some(limit) => format!(
-                "This chat stops sending requests once cumulative usage reaches {} tokens (spent so far: {}). Click to change the budget.",
+                "This chat stops sending requests and cancels in-progress work once cumulative usage reaches {} tokens (spent so far: {}). Click to change the budget.",
                 format_tokens(limit),
                 format_tokens(used)
             ),
@@ -14439,6 +14534,18 @@ impl ThreadView {
                 false,
                 cx,
             ),
+            ThreadError::TokenLimitReached { used, limit } => self.render_error_callout(
+                "Token Limit Reached",
+                format!(
+                    "This chat reached its token limit ({} of {}). Click the token budget indicator to change the limit or start a new chat.",
+                    format_tokens(*used),
+                    format_tokens(*limit)
+                )
+                .into(),
+                false,
+                true,
+                cx,
+            ),
             ThreadError::NoModelSelected => self
                 .render_model_not_available_error(cx)
                 .unwrap_or_else(|| {
@@ -16358,8 +16465,7 @@ mod tests {
         ));
         assert!(!is_auto_retryable_thread_error(&ThreadError::Refusal));
         assert!(is_auto_retryable_thread_error(&ThreadError::Other {
-            message: "Unable to connect. Is the computer able to access the url?"
-                .into(),
+            message: "Unable to connect. Is the computer able to access the url?".into(),
             acp_error_code: None,
         }));
         assert!(!is_auto_retryable_thread_error(&ThreadError::Other {

@@ -1428,10 +1428,7 @@ fn file_len(path: &Path) -> u64 {
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == ErrorKind::NotFound => 0,
         Err(error) => {
-            log::debug!(
-                "failed to read metadata for {}: {error:#}",
-                path.display()
-            );
+            log::debug!("failed to read metadata for {}: {error:#}", path.display());
             0
         }
     }

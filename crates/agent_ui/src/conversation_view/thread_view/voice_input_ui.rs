@@ -1179,9 +1179,7 @@ impl ThreadView {
                 }
             }
 
-            if failure.is_none()
-                && !take.replace_inserted.is_empty()
-                && !take.transcript.is_empty()
+            if failure.is_none() && !take.replace_inserted.is_empty() && !take.transcript.is_empty()
             {
                 let provisional = std::mem::take(&mut take.replace_inserted);
                 let final_text = take.transcript.clone();

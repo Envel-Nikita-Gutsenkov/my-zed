@@ -6,6 +6,93 @@ upstream Zed. It is not a chronological log: the fork ships as a single version.
 
 ## 1.31.0-my.60
 
+### Agent
+
+- Added a Storage settings page (Settings › Storage) that reports disk usage for
+  the thread database (`threads.db` file, WAL and SHM, page count, freelist,
+  threads stored and the largest thread's estimated tokens), application
+  databases, voice models (with per-model sizes and a Delete model button), voice
+  engines, Prettier, logs, hang traces, crash reports, legacy voice recordings
+  and update artifacts, plus the total measured. It has Refresh, Compact DB and
+  Run cleanup buttons.
+- Compact DB switches the thread database to incremental auto-vacuum and runs a
+  full `VACUUM` once when the mode changes, then uses `PRAGMA incremental_vacuum`
+  on later runs. New databases open with incremental auto-vacuum enabled;
+  existing ones only switch during an explicit compaction. Before/after
+  statistics, reclaimed bytes and warnings are reported.
+- Automatic cleanup is off by default. When `storage.auto_cleanup_enabled` is
+  turned on it runs the selected categories once immediately and then repeats
+  every `auto_cleanup_interval_hours` (default 6; `0` means once). All categories
+  default to on: old migration backup copies, hang traces older than 14 days,
+  crash reports older than 14 days, legacy `<data>/voice-recordings`, downloaded
+  update archives and extraction folders older than an hour, rotated
+  `Zed.log.old` trimmed to 2000 lines (the live log is untouched), and stale
+  temporary WAV files from interrupted transcription. The fork's old
+  `disk_cleanup` module was replaced by this shared implementation.
+- Auto mode's queue drain no longer cancels in-flight work when dispatching a
+  queued message. A message is only interrupted when a turn is actually
+  generating or the thread reports background activity; otherwise automatic
+  dispatch leaves pending submissions attached to the thread.
+- The thread token limit is now enforced while a turn is already generating.
+  Once usage reaches the limit, the active generation is cancelled and queued
+  messages, auto-continue and automatic retries stay paused with the token limit
+  notice shown.
+- Command Code and OpenAI-compatible requests to Command Code now send a
+  `commandcode-session-id` header derived from the thread id (or a stable
+  SHA-256 fallback), so a conversation stays pinned to one prompt-cache shard.
+  The header is injected for both OpenAI-compatible and Anthropic-compatible
+  streaming requests.
+- OpenAI-compatible provider settings now accept a literal `api_key` and an
+  `api_key_env` override, which takes precedence over the default
+  `{PROVIDER_ID}_API_KEY` lookup. Changing the key source discards the
+  previously loaded key and reloads it.
+- The supervisor now parses grouped `commandcode --list-models` output, skips
+  vendor headings without separators, bounds discovery to 20 seconds, and
+  refreshes the CLI model cache on the first render when it is empty. Pinned
+  models that the CLI no longer lists stay selectable in the in-chat menu and
+  can be added or removed in Settings › Agent › Supervisor, where they are
+  marked as added manually.
+
+### Memory
+
+- Finished task and display-only terminals now shrink their retained scrollback
+  to a 512 KiB tail, and the agent-facing output capture releases after the final
+  output is cached while still exposing the full head and tail to
+  `head_lines`/`tail_lines`. Headless subprocess handles and parse buffers are
+  dropped when a task finishes, and terminal updates release output when a
+  thread is removed.
+- Terminal output that arrives before the terminal entity exists is bounded to
+  256 KiB, keeping the newest complete lines.
+- Chat images are claimed and released with the entries that reference them, so
+  truncated history and dropped threads no longer keep image assets alive. The
+  GPUI asset cache wakes views waiting on an asset that was removed, and the
+  image viewer participates in the same claiming scheme.
+- The highlight cache now holds weak grammar references so cached highlights do
+  not keep grammars alive, the inline assistant no longer retains confirmed
+  assist alternatives, and the text locator's backward edits stay at a bounded
+  depth during repeated backspaces.
+
+### Voice input
+
+- Local whisper-server models are prewarmed when recording starts, moving model
+  loading out of the first live chunk's latency. If the whisper-server request
+  fails, transcription falls back to a one-shot `whisper-cli` run and surfaces
+  the server's HTTP error when both fail.
+- Live dictation falls back cleanly when streaming fails: after two consecutive
+  failed live passes, live preview stops with an informational notice, backs
+  off polling, and the recording is transcribed as one coherent final take when
+  stopped. Dead air is only skipped when no speech is audible; short or quiet
+  fragments remain pending instead of advancing the cursor, and an audible
+  recording is still sent untrimmed if the final chunks come back empty.
+- The recorder tracks the peak level, active device name and capture stream
+  errors. The UI warns when no sound arrives from the selected device, reports
+  when the microphone stream has stopped working (for example after a headset
+  is unplugged), and shows a live input-level meter.
+- WAV processing uses a digital-silence floor and a relative threshold based on
+  the recording peak, normalizes the peak, and detects pauses relative to the
+  recent average level so quiet speech is not dropped and cuts do not land
+  inside words. Recognized line continuations that split a word are rejoined.
+
 ### Linux
 
 - Zed now starts when a data directory (extensions, languages, debug adapters,
@@ -15,6 +102,15 @@ upstream Zed. It is not a chronological log: the fork ships as a single version.
 - Linux auto-updates now install into the `.app` directory the running binary
   came from, so a fork installed at `~/.local/my-zed.app` updates in place
   instead of being copied to `~/.local/my-/zed.app` and `~/.local/zed.app`.
+
+## 1.31.0-my.58
+
+### Agent
+
+- Auto mode now also retries `ThreadError::Other` failures whose message
+  indicates a transient connection problem (unable to connect, connection,
+  network, timed out, timeout, `econn`, fetch failed, error sending request),
+  alongside stream errors, rate limits and server overloads.
 
 ## 1.31.0-my.59
 

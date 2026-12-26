@@ -291,19 +291,32 @@ impl AgentDiffPane {
     }
 
     fn reject_all(&mut self, _: &RejectAll, window: &mut Window, cx: &mut Context<Self>) {
-        let rhs_editor = self.editor.read(cx).rhs_editor().clone();
-        rhs_editor.update(cx, |editor, cx| {
-            let snapshot = editor.buffer().read(cx).snapshot(cx);
-            reject_edits_in_ranges(
-                editor,
-                &snapshot,
-                &self.thread,
-                vec![editor::Anchor::Min..editor::Anchor::Max],
-                self.workspace.clone(),
-                window,
-                cx,
-            );
-        });
+        let editor = self.editor.clone();
+        let thread = self.thread.clone();
+        let workspace = self.workspace.clone();
+        let answer = crate::ui::confirm_reject_all(window, cx);
+        cx.spawn_in(window, async move |_this, cx| -> anyhow::Result<()> {
+            if !answer.await {
+                return Ok(());
+            }
+            cx.update(|window, cx| {
+                let rhs_editor = editor.read(cx).rhs_editor().clone();
+                rhs_editor.update(cx, |editor, cx| {
+                    let snapshot = editor.buffer().read(cx).snapshot(cx);
+                    reject_edits_in_ranges(
+                        editor,
+                        &snapshot,
+                        &thread,
+                        vec![editor::Anchor::Min..editor::Anchor::Max],
+                        workspace,
+                        window,
+                        cx,
+                    );
+                });
+            })?;
+            Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn keep_all(&mut self, _: &KeepAll, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1402,7 +1415,7 @@ impl AgentDiff {
             Self::register_review_action::<Keep>(workspace, Self::keep, &agent_diff);
             Self::register_review_action::<Reject>(workspace, Self::reject, &agent_diff);
             Self::register_review_action::<KeepAll>(workspace, Self::keep_all, &agent_diff);
-            Self::register_review_action::<RejectAll>(workspace, Self::reject_all, &agent_diff);
+            Self::register_reject_all_action(workspace, &agent_diff);
 
             workspace.items_of_type(cx).collect::<Vec<_>>()
         });
@@ -1442,6 +1455,43 @@ impl AgentDiff {
             } else {
                 cx.propagate();
             }
+        });
+    }
+
+    fn register_reject_all_action(workspace: &mut Workspace, this: &Entity<AgentDiff>) {
+        let this = this.clone();
+        workspace.register_action(move |workspace, _: &RejectAll, window, cx| {
+            let is_reviewing = workspace
+                .active_item(cx)
+                .and_then(|item| item.act_as::<Editor>(cx))
+                .is_some_and(|editor| {
+                    matches!(
+                        this.read(cx).editor_state(&editor.downgrade()),
+                        EditorState::Reviewing
+                    )
+                });
+            if !is_reviewing {
+                cx.propagate();
+                return;
+            }
+
+            let answer = crate::ui::confirm_reject_all(window, cx);
+            let this = this.clone();
+            cx.spawn_in(window, async move |workspace, cx| -> anyhow::Result<()> {
+                if !answer.await {
+                    return Ok(());
+                }
+                workspace.update_in(cx, |workspace, window, cx| {
+                    let task = this.update(cx, |this, cx| {
+                        this.review_in_active_editor(workspace, Self::reject_all, window, cx)
+                    });
+                    if let Some(task) = task {
+                        task.detach_and_log_err(cx);
+                    }
+                })?;
+                Ok(())
+            })
+            .detach_and_log_err(cx);
         });
     }
 

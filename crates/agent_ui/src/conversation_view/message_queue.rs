@@ -222,6 +222,21 @@ impl MessageQueue {
         Some(entry)
     }
 
+    /// Consumes an outstanding `AbsorbingCancel` state.
+    ///
+    /// The cancellation Stopped event can arrive while the message that
+    /// triggered the cancel is still loading its contents. If that event is
+    /// dropped early, the next turn's Stopped would swallow its auto-drain
+    /// instead, stranding the rest of the queue.
+    pub fn absorb_cancellation(&mut self) -> bool {
+        if matches!(self.processing_state, ProcessingState::AbsorbingCancel) {
+            self.processing_state = ProcessingState::AutoProcess;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Called when the user stops generation; queued messages stay put until
     /// the user re-engages.
     pub fn pause(&mut self) {
