@@ -2443,10 +2443,9 @@ impl ConversationView {
                 if *stop_reason == Some(acp_v2::StopReason::MaxTokens)
                     && thread.read(cx).uses_reported_activity()
                 {
-                    let mut sent_queued_message = false;
                     let mut auto_continued = false;
                     if let Some(active) = self.thread_view(&session_id) {
-                        sent_queued_message = active.update(cx, |active, cx| {
+                        let sent_queued_message = active.update(cx, |active, cx| {
                             active.message_queue.pause();
                             if is_subagent {
                                 false
