@@ -777,15 +777,18 @@ impl ConversationView {
         thread: Entity<AcpThread>,
         session_id: &acp_v2::SessionId,
         cx: &mut Context<Self>,
-    ) {
-        let enabled = ThreadMetadataStore::try_global(cx).is_some_and(|store| {
-            store
-                .read(cx)
-                .entry_by_session(session_id)
-                .is_some_and(|metadata| metadata.auto_continue)
-        });
+    ) -> bool {
+        let enabled = match self.thread_view(session_id) {
+            Some(active) => active.read(cx).auto_continue_enabled(cx),
+            None => ThreadMetadataStore::try_global(cx).is_some_and(|store| {
+                store
+                    .read(cx)
+                    .entry_by_session(session_id)
+                    .is_some_and(|metadata| metadata.auto_continue)
+            }),
+        };
         if !enabled {
-            return;
+            return false;
         }
 
         let is_done = thread
@@ -801,14 +804,16 @@ impl ConversationView {
                 text.contains("ALL DONE") || text.contains(agent::AUTO_CONTINUE_BLOCKED_MARKER)
             });
         if is_done {
-            return;
+            // The turn ended on its own; suppress the token-limit failure that
+            // would otherwise be reported for the interrupted nudge.
+            return true;
         }
 
         // Multiple events (EndTurn, sandbox notice, tool failure) can each request a
         // nudge. Claim a single pending slot so at most one auto-continue turn can
         // ever be in flight, regardless of how many triggers race.
         if self.auto_continue_pending {
-            return;
+            return true;
         }
         self.auto_continue_pending = true;
         let session_id = session_id.clone();
@@ -838,6 +843,7 @@ impl ConversationView {
             .log_err();
         })
         .detach();
+        true
     }
 }
 
@@ -2437,17 +2443,34 @@ impl ConversationView {
                 if *stop_reason == Some(acp_v2::StopReason::MaxTokens)
                     && thread.read(cx).uses_reported_activity()
                 {
+                    let mut sent_queued_message = false;
+                    let mut auto_continued = false;
                     if let Some(active) = self.thread_view(&session_id) {
-                        active.update(cx, |active, cx| {
+                        sent_queued_message = active.update(cx, |active, cx| {
                             active.message_queue.pause();
-                            active
-                                .handle_thread_error(anyhow::Error::new(MaxOutputTokensError), cx);
-                            if !is_subagent {
-                                active.maybe_auto_drain_queue(true, window, cx);
+                            if is_subagent {
+                                false
+                            } else {
+                                active.maybe_auto_drain_queue(true, window, cx)
                             }
                         });
+                        if !sent_queued_message
+                            && !is_subagent
+                            && active.read(cx).auto_continue_enabled(cx)
+                        {
+                            auto_continued =
+                                self.nudge_auto_continue(thread.clone(), &session_id, cx);
+                        }
+                        if !sent_queued_message && !auto_continued {
+                            active.update(cx, |active, cx| {
+                                active.handle_thread_error(
+                                    anyhow::Error::new(MaxOutputTokensError),
+                                    cx,
+                                );
+                            });
+                        }
                     }
-                    if !is_subagent {
+                    if !is_subagent && !auto_continued {
                         self.notify_with_sound(
                             "Agent stopped at the output token limit",
                             IconName::Warning,
@@ -6887,6 +6910,125 @@ pub(crate) mod tests {
             ));
             assert_eq!(view.message_queue.len(), 1);
         });
+    }
+
+    #[gpui::test]
+    async fn test_reported_max_tokens_auto_continues_only_when_enabled(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(language_model::init);
+
+        for enabled in [false, true] {
+            let connection = StubAgentConnection::new().with_receipt_submissions(true);
+            let (conversation_view, cx) =
+                setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            add_to_workspace(conversation_view.clone(), cx);
+            let thread_view = active_thread(&conversation_view, cx);
+            let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+            set_auto_continue(&thread_view, enabled, cx);
+
+            thread.update(cx, |thread, cx| {
+                thread
+                    .update_session_state(
+                        acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                        cx,
+                    )
+                    .expect("running");
+                thread
+                    .update_session_state(
+                        acp_v2::StateUpdate::Idle(
+                            acp_v2::IdleStateUpdate::new()
+                                .stop_reason(acp_v2::StopReason::MaxTokens),
+                        ),
+                        cx,
+                    )
+                    .expect("max tokens stop");
+            });
+            cx.run_until_parked();
+
+            let finish_nudge = enabled.then(|| connection.defer_next_receipt_response());
+            cx.executor().advance_clock(Duration::from_millis(750));
+            cx.run_until_parked();
+
+            if enabled {
+                assert_eq!(
+                    connection.take_receipt_prompt(),
+                    Some(vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                        agent::AUTO_CONTINUE_NUDGE
+                    ))])
+                );
+                thread_view.read_with(cx, |view, _| {
+                    assert!(view.thread_error.is_none());
+                });
+                finish_nudge
+                    .expect("pending nudge")
+                    .send(Ok(acp_v2::PromptResponse::new("echo")))
+                    .expect("nudge response");
+                cx.run_until_parked();
+            } else {
+                assert!(connection.take_receipt_prompt().is_none());
+                thread_view.read_with(cx, |view, _| {
+                    assert!(matches!(
+                        view.thread_error,
+                        Some(ThreadError::MaxOutputTokens)
+                    ));
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_legacy_max_tokens_auto_continues_only_when_enabled(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        for enabled in [false, true] {
+            let connection = StubAgentConnection::new();
+            let (conversation_view, cx) =
+                setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            add_to_workspace(conversation_view.clone(), cx);
+            let thread_view = active_thread(&conversation_view, cx);
+            set_auto_continue(&thread_view, enabled, cx);
+
+            let finish_first = connection.defer_next_prompt_response();
+            message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+                editor.set_text("first", window, cx);
+            });
+            thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+            cx.run_until_parked();
+
+            finish_first
+                .send(Ok(acp_v1::PromptResponse::new(
+                    acp_v1::StopReason::MaxTokens,
+                )))
+                .expect("pending prompt");
+            cx.run_until_parked();
+
+            let finish_nudge = enabled.then(|| connection.defer_next_prompt_response());
+            cx.executor().advance_clock(Duration::from_millis(750));
+            cx.run_until_parked();
+
+            if enabled {
+                thread_view.read_with(cx, |view, cx| {
+                    assert!(view.thread_error.is_none());
+                    assert!(matches!(
+                        view.in_flight_prompt(cx).as_deref(),
+                        Some([acp_v2::ContentBlock::Text(text)])
+                            if text.text == agent::AUTO_CONTINUE_NUDGE
+                    ));
+                });
+                finish_nudge
+                    .expect("pending nudge")
+                    .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+                    .expect("nudge response");
+                cx.run_until_parked();
+            } else {
+                thread_view.read_with(cx, |view, _| {
+                    assert!(matches!(
+                        view.thread_error,
+                        Some(ThreadError::MaxOutputTokens)
+                    ));
+                });
+            }
+        }
     }
 
     #[gpui::test]

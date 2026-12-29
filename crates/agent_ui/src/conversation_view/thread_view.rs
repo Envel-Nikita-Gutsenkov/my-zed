@@ -10,10 +10,10 @@ use agent_client_protocol::v2::schema as acp_v2;
 use std::{cell::RefCell, path::Path};
 
 use acp_thread::{
-    Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, OutputTokensUpdate,
-    SandboxAuthorizationDetails, SandboxFallbackAuthorizationDetails, SandboxNotAppliedReason,
-    SessionMessageSide, SubmissionId, SubmissionResponse, SubmissionState, ToolCallLocation,
-    decode_path_escapes,
+    Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, MaxOutputTokensError,
+    OutputTokensUpdate, SandboxAuthorizationDetails, SandboxFallbackAuthorizationDetails,
+    SandboxNotAppliedReason, SessionMessageSide, SubmissionId, SubmissionResponse, SubmissionState,
+    ToolCallLocation, decode_path_escapes,
 };
 use agent::{
     SandboxStatusKey, SandboxStatusRefresh, SkillLoadingIssue, SkillLoadingIssueKind,
@@ -2650,8 +2650,28 @@ impl ThreadView {
                     Ok(Some(SubmissionResponse::Accepted(_))) => {}
                     Ok(None) => {}
                     Err(error) => {
-                        this.handle_thread_error(error, cx);
-                        this.maybe_auto_drain_queue(true, window, cx);
+                        let auto_continue_max_tokens = error.is::<MaxOutputTokensError>()
+                            && this.parent_session_id.is_none()
+                            && this.auto_continue_enabled(cx)
+                            && this.token_limit_exceeded(cx).is_none();
+                        if auto_continue_max_tokens {
+                            let sent_queued_message = this.maybe_auto_drain_queue(true, window, cx);
+                            let auto_continued = sent_queued_message || {
+                                let thread = this.thread.clone();
+                                let session_id = this.session_id.clone();
+                                this.server_view
+                                    .update(cx, |view, cx| {
+                                        view.nudge_auto_continue(thread, &session_id, cx)
+                                    })
+                                    .unwrap_or(false)
+                            };
+                            if !auto_continued {
+                                this.handle_thread_error(error, cx);
+                            }
+                        } else {
+                            this.handle_thread_error(error, cx);
+                            this.maybe_auto_drain_queue(true, window, cx);
+                        }
                     }
                 }
             })?;
