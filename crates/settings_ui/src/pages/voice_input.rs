@@ -747,12 +747,14 @@ fn render_model_row(
                         window,
                         cx,
                         move |content, _| {
-                            content
+                            let local = content
                                 .voice_input
                                 .get_or_insert_default()
                                 .local
-                                .get_or_insert_default()
-                                .model = Some(model.id.to_string());
+                                .get_or_insert_default();
+                            local.model = Some(model.id.to_string());
+                            local.engine =
+                                Some(voice_input::local_engine_setting(model.engine));
                         },
                     )
                     .log_err();

@@ -621,6 +621,15 @@ fn catalog_engine(engine: VoiceInputLocalEngine) -> Result<LocalEngine> {
     }
 }
 
+/// Settings value that records an explicit choice of a catalog model's engine.
+pub fn local_engine_setting(engine: LocalEngine) -> VoiceInputLocalEngine {
+    match engine {
+        LocalEngine::WhisperCpp => VoiceInputLocalEngine::WhisperCpp,
+        LocalEngine::SherpaOnnx => VoiceInputLocalEngine::SherpaOnnx,
+        LocalEngine::TinyAsr => VoiceInputLocalEngine::TinyAsr,
+    }
+}
+
 /// How long an idle model server is kept in memory before it is killed.
 ///
 /// Reloading is expensive, but a Large model holds ~2 GB resident, so it must

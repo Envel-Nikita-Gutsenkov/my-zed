@@ -577,7 +577,11 @@ impl ThreadView {
         update_settings_file(fs, cx, move |settings, _cx| {
             let voice = settings.voice_input.get_or_insert_default();
             voice.engine = Some(voice_input::VoiceInputEngine::Local);
-            voice.local.get_or_insert_default().model = Some(model_id.to_string());
+            let local = voice.local.get_or_insert_default();
+            local.model = Some(model_id.to_string());
+            if let Some(model) = voice_input::local_model(model_id) {
+                local.engine = Some(voice_input::local_engine_setting(model.engine));
+            }
         });
         // Picking a model that is not on disk is an explicit request to use it,
         // so fetch it right away instead of failing on the first dictation.

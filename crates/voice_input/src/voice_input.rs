@@ -38,7 +38,8 @@ pub use downloads::{
     status as model_download_status, whisper_binary_ready, whisper_install_status,
 };
 pub use local::{
-    DownloadProgress, ensure_model, models_dir as local_models_dir, prewarm_local, transcribe_local,
+    DownloadProgress, ensure_model, local_engine_setting, models_dir as local_models_dir,
+    prewarm_local, transcribe_local,
 };
 pub use recorder::{
     AutoStopReason, InputDeviceInfo, Recorder, auto_stop_reason, input_devices, is_too_short,

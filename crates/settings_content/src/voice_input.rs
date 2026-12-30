@@ -408,15 +408,33 @@ pub struct VoiceInputLocalSettingsContent {
 
 impl VoiceInputLocalSettingsContent {
     pub fn engine(&self) -> VoiceInputLocalEngine {
-        self.engine.unwrap_or_default()
+        self.engine.unwrap_or_else(|| {
+            // A custom `model_path` written before TinyASR existed belonged to
+            // the old default, whisper.cpp.
+            if self.model_path().is_some() {
+                VoiceInputLocalEngine::WhisperCpp
+            } else {
+                VoiceInputLocalEngine::default()
+            }
+        })
     }
 
     pub fn model(&self) -> &str {
-        self.model
+        let model = self
+            .model
             .as_deref()
             .map(str::trim)
             .filter(|model| !model.is_empty())
-            .unwrap_or(DEFAULT_LOCAL_MODEL)
+            .unwrap_or(DEFAULT_LOCAL_MODEL);
+        let is_explicit = self.engine.is_some();
+        // A non-TinyASR model without an explicit engine is left over from the
+        // old default; TinyASR takes priority over it so upgrading does not keep
+        // dictation tied to an external binary.
+        if self.model_path().is_none() && !is_explicit && !model.starts_with("tinyasr-") {
+            DEFAULT_LOCAL_MODEL
+        } else {
+            model
+        }
     }
 
     pub fn model_path(&self) -> Option<&str> {
@@ -613,6 +631,19 @@ mod tests {
         assert_eq!(content.local().threads(), Some(8));
         assert_eq!(local.extra_args(), ["--foo".to_string(), "bar".to_string()]);
         assert_eq!(local.endpoint(), Some("http://127.0.0.1:8000/v1"));
+    }
+
+    #[test]
+    fn legacy_local_model_without_engine_yields_to_tiny_asr() {
+        let content = parse(r#"{ "local": { "model": "whisper-small" } }"#);
+        assert_eq!(content.local().model(), DEFAULT_LOCAL_MODEL);
+        assert_eq!(content.local().engine(), VoiceInputLocalEngine::TinyAsr);
+
+        let explicit = parse(
+            r#"{ "local": { "engine": "whisper_cpp", "model": "whisper-small" } }"#,
+        );
+        assert_eq!(explicit.local().model(), "whisper-small");
+        assert_eq!(explicit.local().engine(), VoiceInputLocalEngine::WhisperCpp);
     }
 
     #[test]
