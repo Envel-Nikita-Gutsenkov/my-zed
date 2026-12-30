@@ -616,8 +616,8 @@ impl ThreadView {
         let model_id = content.local().model().to_string();
         let model = voice_input::local_model(&model_id);
         // TinyASR runs in-process and never needs the whisper.cpp binary.
-        let binary_required = model
-            .is_some_and(|model| model.engine != voice_input::LocalEngine::TinyAsr);
+        let binary_required =
+            model.is_some_and(|model| model.engine != voice_input::LocalEngine::TinyAsr);
         let binary_missing = binary_required && !voice_input::whisper_binary_ready();
         let model_missing = model.is_some_and(|model| {
             !voice_input::model_is_downloaded(VoiceInputSettings::get_global(cx), model)

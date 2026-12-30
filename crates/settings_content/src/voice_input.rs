@@ -639,16 +639,16 @@ mod tests {
         assert_eq!(content.local().model(), DEFAULT_LOCAL_MODEL);
         assert_eq!(content.local().engine(), VoiceInputLocalEngine::TinyAsr);
 
-        let explicit = parse(
-            r#"{ "local": { "engine": "whisper_cpp", "model": "whisper-small" } }"#,
-        );
+        let explicit =
+            parse(r#"{ "local": { "engine": "whisper_cpp", "model": "whisper-small" } }"#);
         assert_eq!(explicit.local().model(), "whisper-small");
         assert_eq!(explicit.local().engine(), VoiceInputLocalEngine::WhisperCpp);
     }
 
     #[test]
     fn tiny_asr_engine_parses_from_settings() {
-        let content = parse(r#"{ "local": { "engine": "tiny_asr", "model": "tinyasr-en-ru-uk" } }"#);
+        let content =
+            parse(r#"{ "local": { "engine": "tiny_asr", "model": "tinyasr-en-ru-uk" } }"#);
         assert_eq!(content.local().engine(), VoiceInputLocalEngine::TinyAsr);
         assert_eq!(content.local().model(), "tinyasr-en-ru-uk");
     }

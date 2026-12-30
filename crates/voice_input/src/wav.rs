@@ -91,12 +91,9 @@ fn wav_data(wav: &[u8]) -> &[u8] {
         while offset.saturating_add(8) <= wav.len() {
             let chunk_id = &wav[offset..offset + 4];
             let size_bytes = &wav[offset + 4..offset + 8];
-            let chunk_size = u32::from_le_bytes([
-                size_bytes[0],
-                size_bytes[1],
-                size_bytes[2],
-                size_bytes[3],
-            ]) as usize;
+            let chunk_size =
+                u32::from_le_bytes([size_bytes[0], size_bytes[1], size_bytes[2], size_bytes[3]])
+                    as usize;
             let data_start = offset + 8;
             let data_end = data_start.saturating_add(chunk_size).min(wav.len());
             if chunk_id == b"data" {

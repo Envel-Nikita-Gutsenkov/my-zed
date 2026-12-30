@@ -122,7 +122,8 @@ pub fn tinyasr_file_url(file_name: &str) -> String {
     format!("{TINYASR_MODELS_URL}{file_name}")
 }
 
-const TINYASR_DESCRIPTION: &str = "In-process TinyASR model. Very lightweight and fast on CPU; downloads in seconds.";
+const TINYASR_DESCRIPTION: &str =
+    "In-process TinyASR model. Very lightweight and fast on CPU; downloads in seconds.";
 
 const fn tinyasr_model(
     id: &'static str,
@@ -236,42 +237,17 @@ pub const LOCAL_MODELS: &[LocalModelDef] = &[
         "en-ru-uk.tzf.gz",
         &["en", "ru", "uk"],
     ),
-    tinyasr_model(
-        "tinyasr-am",
-        "TinyASR: Amharic",
-        "am.tzf.gz",
-        &["am"],
-    ),
-    tinyasr_model(
-        "tinyasr-ar",
-        "TinyASR: Arabic",
-        "ar.tzf.gz",
-        &["ar"],
-    ),
-    tinyasr_model(
-        "tinyasr-be",
-        "TinyASR: Belarusian",
-        "be.tzf.gz",
-        &["be"],
-    ),
+    tinyasr_model("tinyasr-am", "TinyASR: Amharic", "am.tzf.gz", &["am"]),
+    tinyasr_model("tinyasr-ar", "TinyASR: Arabic", "ar.tzf.gz", &["ar"]),
+    tinyasr_model("tinyasr-be", "TinyASR: Belarusian", "be.tzf.gz", &["be"]),
     tinyasr_model(
         "tinyasr-bg-sr-hr-bs-sl-mk",
         "TinyASR: Bulgarian, Serbian, Croatian, Bosnian, Slovenian, Macedonian",
         "bg-sr-hr-bs-sl-mk.tzf.gz",
         &["bg", "sr", "hr", "bs", "sl", "mk"],
     ),
-    tinyasr_model(
-        "tinyasr-bn",
-        "TinyASR: Bengali",
-        "bn.tzf.gz",
-        &["bn"],
-    ),
-    tinyasr_model(
-        "tinyasr-el",
-        "TinyASR: Greek",
-        "el.tzf.gz",
-        &["el"],
-    ),
+    tinyasr_model("tinyasr-bn", "TinyASR: Bengali", "bn.tzf.gz", &["bn"]),
+    tinyasr_model("tinyasr-el", "TinyASR: Greek", "el.tzf.gz", &["el"]),
     tinyasr_model(
         "tinyasr-en-es-it-pt",
         "TinyASR: English, Spanish, Italian, Portuguese",
@@ -290,12 +266,7 @@ pub const LOCAL_MODELS: &[LocalModelDef] = &[
         "en-km.tzf.gz",
         &["en", "km"],
     ),
-    tinyasr_model(
-        "tinyasr-fa",
-        "TinyASR: Persian",
-        "fa.tzf.gz",
-        &["fa"],
-    ),
+    tinyasr_model("tinyasr-fa", "TinyASR: Persian", "fa.tzf.gz", &["fa"]),
     tinyasr_model(
         "tinyasr-fr-de",
         "TinyASR: French, German",
@@ -308,12 +279,7 @@ pub const LOCAL_MODELS: &[LocalModelDef] = &[
         "gu-bn-pa-si-or-as.tzf.gz",
         &["gu", "bn", "pa", "si", "or", "as"],
     ),
-    tinyasr_model(
-        "tinyasr-he",
-        "TinyASR: Hebrew",
-        "he.tzf.gz",
-        &["he"],
-    ),
+    tinyasr_model("tinyasr-he", "TinyASR: Hebrew", "he.tzf.gz", &["he"]),
     tinyasr_model(
         "tinyasr-hi-mr-ur",
         "TinyASR: Hindi, Marathi, Urdu",
@@ -332,12 +298,7 @@ pub const LOCAL_MODELS: &[LocalModelDef] = &[
         "id-ms.tzf.gz",
         &["id", "ms"],
     ),
-    tinyasr_model(
-        "tinyasr-ja",
-        "TinyASR: Japanese",
-        "ja.tzf.gz",
-        &["ja"],
-    ),
+    tinyasr_model("tinyasr-ja", "TinyASR: Japanese", "ja.tzf.gz", &["ja"]),
     tinyasr_model(
         "tinyasr-ka-hy",
         "TinyASR: Georgian, Armenian",
@@ -350,36 +311,16 @@ pub const LOCAL_MODELS: &[LocalModelDef] = &[
         "kk-ky.tzf.gz",
         &["kk", "ky"],
     ),
-    tinyasr_model(
-        "tinyasr-ko",
-        "TinyASR: Korean",
-        "ko.tzf.gz",
-        &["ko"],
-    ),
-    tinyasr_model(
-        "tinyasr-ku",
-        "TinyASR: Kurdish",
-        "ku.tzf.gz",
-        &["ku"],
-    ),
+    tinyasr_model("tinyasr-ko", "TinyASR: Korean", "ko.tzf.gz", &["ko"]),
+    tinyasr_model("tinyasr-ku", "TinyASR: Kurdish", "ku.tzf.gz", &["ku"]),
     tinyasr_model(
         "tinyasr-lt-lv",
         "TinyASR: Lithuanian, Latvian",
         "lt-lv.tzf.gz",
         &["lt", "lv"],
     ),
-    tinyasr_model(
-        "tinyasr-mn",
-        "TinyASR: Mongolian",
-        "mn.tzf.gz",
-        &["mn"],
-    ),
-    tinyasr_model(
-        "tinyasr-my",
-        "TinyASR: Burmese",
-        "my.tzf.gz",
-        &["my"],
-    ),
+    tinyasr_model("tinyasr-mn", "TinyASR: Mongolian", "mn.tzf.gz", &["mn"]),
+    tinyasr_model("tinyasr-my", "TinyASR: Burmese", "my.tzf.gz", &["my"]),
     tinyasr_model(
         "tinyasr-nl-sv-no-da-is-af",
         "TinyASR: Dutch, Swedish, Norwegian, Danish, Icelandic, Afrikaans",
@@ -404,24 +345,14 @@ pub const LOCAL_MODELS: &[LocalModelDef] = &[
         "ta-te-kn-ml.tzf.gz",
         &["ta", "te", "kn", "ml"],
     ),
-    tinyasr_model(
-        "tinyasr-tg",
-        "TinyASR: Tajik",
-        "tg.tzf.gz",
-        &["tg"],
-    ),
+    tinyasr_model("tinyasr-tg", "TinyASR: Tajik", "tg.tzf.gz", &["tg"]),
     tinyasr_model(
         "tinyasr-th-lo",
         "TinyASR: Thai, Lao",
         "th-lo.tzf.gz",
         &["th", "lo"],
     ),
-    tinyasr_model(
-        "tinyasr-tk",
-        "TinyASR: Turkmen",
-        "tk.tzf.gz",
-        &["tk"],
-    ),
+    tinyasr_model("tinyasr-tk", "TinyASR: Turkmen", "tk.tzf.gz", &["tk"]),
     tinyasr_model(
         "tinyasr-tr-az",
         "TinyASR: Turkish, Azerbaijani",
@@ -434,30 +365,10 @@ pub const LOCAL_MODELS: &[LocalModelDef] = &[
         "tt-ba.tzf.gz",
         &["tt", "ba"],
     ),
-    tinyasr_model(
-        "tinyasr-uz",
-        "TinyASR: Uzbek",
-        "uz.tzf.gz",
-        &["uz"],
-    ),
-    tinyasr_model(
-        "tinyasr-vi",
-        "TinyASR: Vietnamese",
-        "vi.tzf.gz",
-        &["vi"],
-    ),
-    tinyasr_model(
-        "tinyasr-yue",
-        "TinyASR: Cantonese",
-        "yue.tzf.gz",
-        &["yue"],
-    ),
-    tinyasr_model(
-        "tinyasr-zh",
-        "TinyASR: Chinese",
-        "zh.tzf.gz",
-        &["zh"],
-    ),
+    tinyasr_model("tinyasr-uz", "TinyASR: Uzbek", "uz.tzf.gz", &["uz"]),
+    tinyasr_model("tinyasr-vi", "TinyASR: Vietnamese", "vi.tzf.gz", &["vi"]),
+    tinyasr_model("tinyasr-yue", "TinyASR: Cantonese", "yue.tzf.gz", &["yue"]),
+    tinyasr_model("tinyasr-zh", "TinyASR: Chinese", "zh.tzf.gz", &["zh"]),
 ];
 
 pub const DEFAULT_LOCAL_MODEL: &str = "tinyasr-en-ru-uk";

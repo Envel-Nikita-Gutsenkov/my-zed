@@ -422,8 +422,8 @@ fn local_section(
     cx: &mut App,
 ) -> AnyElement {
     let selected_model = settings.local().model().to_string();
-    let selected_is_tinyasr = local_model(&selected_model)
-        .is_some_and(|model| model.engine == LocalEngine::TinyAsr);
+    let selected_is_tinyasr =
+        local_model(&selected_model).is_some_and(|model| model.engine == LocalEngine::TinyAsr);
     let dimmed = engine != VoiceInputEngine::Local;
 
     let rows = LOCAL_MODELS
@@ -486,9 +486,7 @@ fn render_inprocess_engine_row(cx: &App) -> AnyElement {
 ///
 /// Returns `None` when the selected model has no language list (for example
 /// whisper.cpp, which auto-detects on its own).
-fn language_section(
-    settings: &voice_input::VoiceInputSettingsContent,
-) -> Option<AnyElement> {
+fn language_section(settings: &voice_input::VoiceInputSettingsContent) -> Option<AnyElement> {
     let local = settings.local();
     let selected_model = local.model();
     let model = local_model(selected_model)?;
@@ -560,10 +558,7 @@ fn language_button(
                 window,
                 cx,
                 move |content, _| {
-                    content
-                        .voice_input
-                        .get_or_insert_default()
-                        .language = Some(match code {
+                    content.voice_input.get_or_insert_default().language = Some(match code {
                         Some(code) => code.to_string(),
                         None => "auto".to_string(),
                     });
@@ -754,8 +749,7 @@ fn render_model_row(
                                 .local
                                 .get_or_insert_default();
                             local.model = Some(model.id.to_string());
-                            local.engine =
-                                Some(voice_input::local_engine_setting(model.engine));
+                            local.engine = Some(voice_input::local_engine_setting(model.engine));
                         },
                     )
                     .log_err();

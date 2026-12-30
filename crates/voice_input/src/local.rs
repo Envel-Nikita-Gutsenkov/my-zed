@@ -155,9 +155,7 @@ fn inflate_gzip_file(source: &Path, destination: &Path) -> Result<()> {
 fn primary_path(model: &LocalModelDef, dir: &Path) -> Result<PathBuf> {
     match model.download {
         Download::File { file_name, .. } => Ok(dir.join(file_name)),
-        Download::TinyAsr { model_file } => {
-            Ok(dir.join(catalog::ungzipped_name(model_file)))
-        }
+        Download::TinyAsr { model_file } => Ok(dir.join(catalog::ungzipped_name(model_file))),
         Download::Archive { .. } => {
             // Unpacked archives contain a single top-level directory that holds
             // the model files; sherpa's engine reads them from there.
@@ -480,7 +478,10 @@ fn transcribe_tinyasr(
     );
     let mut transcription = tinyasr::Transcription::new(&models, &language, tinyasr::DEFAULT_BEAM)
         .map_err(|error| anyhow!("could not start TinyASR transcription: {error}"))?;
-    if let Some(context) = prompt_context.map(str::trim).filter(|text| !text.is_empty()) {
+    if let Some(context) = prompt_context
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
         transcription.set_context(&[(context, 1.0)], tinyasr::DEFAULT_CONTEXT_SCORE);
     }
     transcription.push(pcm);
@@ -1127,16 +1128,14 @@ mod tests {
     fn inflates_gzip_files() {
         use std::io::Write as _;
 
-        let dir = std::env::temp_dir().join(format!(
-            "voice-input-inflate-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("voice-input-inflate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let source = dir.join("data.bin.gz");
         let destination = dir.join("data.bin");
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(b"tinyasr payload").expect("write payload");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(b"tinyasr payload")
+            .expect("write payload");
         let compressed = encoder.finish().expect("finish gzip");
         std::fs::write(&source, compressed).expect("write gzip file");
 

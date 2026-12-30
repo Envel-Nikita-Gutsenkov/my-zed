@@ -184,8 +184,7 @@ impl ResourceMonitor {
         }
         let interval = Duration::from_secs(settings.sample_interval_secs);
         let mut system = System::new_with_specifics(
-            RefreshKind::nothing()
-                .with_cpu(CpuRefreshKind::nothing().with_cpu_usage()),
+            RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_cpu_usage()),
         );
         // Discard the first sample: CPU usage needs two refreshes separated by
         // one interval to become meaningful.
