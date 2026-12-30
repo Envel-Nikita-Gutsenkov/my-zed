@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{App, ScrollHandle, SharedString, Window, prelude::*};
+use gpui::{App, ElementId, ScrollHandle, SharedString, Window, prelude::*};
 use settings::Settings as _;
 use ui::{
     Button, ButtonStyle, Divider, Icon, IconName, IconSize, Label, LabelSize, ProgressBar,
@@ -489,7 +489,8 @@ fn render_inprocess_engine_row(cx: &App) -> AnyElement {
 fn language_section(
     settings: &voice_input::VoiceInputSettingsContent,
 ) -> Option<AnyElement> {
-    let selected_model = settings.local().model();
+    let local = settings.local();
+    let selected_model = local.model();
     let model = local_model(selected_model)?;
     if model.languages.is_empty() {
         return None;
@@ -540,7 +541,7 @@ fn language_section(
 }
 
 fn language_button(
-    id: impl Into<SharedString>,
+    id: impl Into<ElementId>,
     label: String,
     selected: bool,
     code: Option<&'static str>,
