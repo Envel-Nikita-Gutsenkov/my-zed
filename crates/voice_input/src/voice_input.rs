@@ -27,8 +27,8 @@ use http_client::HttpClient;
 
 pub use catalog::{
     CLOUD_PRESETS, CloudPreset, DEFAULT_CLOUD_PRESET, DEFAULT_LOCAL_MODEL, Download, LOCAL_MODELS,
-    LocalEngine, LocalModelDef, cloud_preset, is_downloaded, is_downloaded_by_id, local_model,
-    model_dir, models_dir, resolve_binary, whisper_binary,
+    LocalEngine, LocalModelDef, cloud_preset, is_downloaded, is_downloaded_by_id, language_name,
+    local_model, model_dir, models_dir, resolve_binary, whisper_binary,
 };
 pub use correction::{apply as apply_correction, prompt as correction_prompt};
 pub use downloads::{ModelDownload, ModelDownloadStatus};
@@ -66,8 +66,8 @@ pub fn model_is_downloaded(settings: &VoiceInputSettings, model: &LocalModelDef)
 }
 
 pub use wav::{
-    TARGET_SAMPLE_RATE, contains_audible_speech, encode_live_chunk, encode_wav, live_split_point,
-    split_and_encode, split_mono_and_encode, to_transcription_wav, wav_duration,
+    TARGET_SAMPLE_RATE, contains_audible_speech, decode_pcm, encode_live_chunk, encode_wav,
+    live_split_point, split_and_encode, split_mono_and_encode, to_transcription_wav, wav_duration,
 };
 
 /// Registers voice input settings with the settings store.
@@ -152,9 +152,9 @@ mod tests {
     }
 
     #[test]
-    fn local_defaults_are_whisper_cpp() {
+    fn local_defaults_are_tiny_asr() {
         let local = VoiceInputSettingsContent::default().local();
-        assert_eq!(local.engine(), VoiceInputLocalEngine::WhisperCpp);
+        assert_eq!(local.engine(), VoiceInputLocalEngine::TinyAsr);
         assert_eq!(local.model(), DEFAULT_LOCAL_MODEL);
         assert!(!local.auto_download());
         assert!(local.extra_args().is_empty());

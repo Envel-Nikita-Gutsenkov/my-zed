@@ -30,7 +30,7 @@ use util::ResultExt as _;
 use crate::VoiceInputLocalEngine;
 use crate::catalog::{self, Download, LocalEngine, LocalModelDef};
 use crate::settings::VoiceInputSettings;
-use crate::wav::wav_duration;
+use crate::wav::{decode_pcm, wav_duration};
 
 /// Shared counters for an in-progress model download.
 #[derive(Clone, Debug, Default)]
@@ -103,12 +103,61 @@ pub async fn ensure_model(
             std::fs::remove_file(&archive_path).log_err();
             primary_path(model, &dir)
         }
+        Download::TinyAsr { model_file } => {
+            for file_name in [
+                model_file,
+                catalog::TINYASR_VAD_FILE,
+                catalog::TINYASR_LID_FILE,
+            ] {
+                download_and_inflate(client, file_name, &dir, progress).await?;
+            }
+            primary_path(model, &dir)
+        }
     }
+}
+
+/// Downloads a gzipped TinyASR file and inflates it next to the part file.
+async fn download_and_inflate(
+    client: &dyn HttpClient,
+    source_file: &str,
+    dir: &Path,
+    progress: &DownloadProgress,
+) -> Result<()> {
+    let target = dir.join(catalog::ungzipped_name(source_file));
+    if target.is_file() {
+        return Ok(());
+    }
+    let url = catalog::tinyasr_file_url(source_file);
+    let partial = dir.join(format!("{source_file}.part"));
+    if let Err(error) = download_to_file(client, &url, &partial, progress).await {
+        std::fs::remove_file(&partial).log_err();
+        return Err(error);
+    }
+    let inflate_result = inflate_gzip_file(&partial, &target);
+    std::fs::remove_file(&partial).log_err();
+    if inflate_result.is_err() {
+        std::fs::remove_file(&target).log_err();
+    }
+    inflate_result
+}
+
+fn inflate_gzip_file(source: &Path, destination: &Path) -> Result<()> {
+    let compressed = std::fs::File::open(source)
+        .with_context(|| format!("could not open {}", source.display()))?;
+    let mut decoder = flate2::read::GzDecoder::new(std::io::BufReader::new(compressed));
+    let mut output = std::fs::File::create(destination)
+        .with_context(|| format!("could not create {}", destination.display()))?;
+    std::io::copy(&mut decoder, &mut output)
+        .with_context(|| format!("could not decompress {}", source.display()))?;
+    Ok(())
 }
 
 fn primary_path(model: &LocalModelDef, dir: &Path) -> Result<PathBuf> {
     match model.download {
         Download::File { file_name, .. } => Ok(dir.join(file_name)),
+        Download::TinyAsr { model_file } => {
+            Ok(dir.join(catalog::ungzipped_name(model_file)))
+        }
         Download::Archive { .. } => {
             // Unpacked archives contain a single top-level directory that holds
             // the model files; sherpa's engine reads them from there.
@@ -305,6 +354,27 @@ pub async fn transcribe_local(
 
     let (engine, model_path) = local_engine_and_model(settings)?;
 
+    if engine == LocalEngine::TinyAsr {
+        let vad_path = model_path
+            .parent()
+            .map(|dir| dir.join(catalog::ungzipped_name(catalog::TINYASR_VAD_FILE)))
+            .ok_or_else(|| {
+                anyhow!(
+                    "TinyASR model {} has no parent directory",
+                    model_path.display()
+                )
+            })?;
+        let pcm = decode_pcm(wav);
+        return transcribe_tinyasr(
+            &model_path,
+            &vad_path,
+            content.language(),
+            local.threads(),
+            prompt_context,
+            &pcm,
+        );
+    }
+
     let binary = catalog::resolve_binary(engine, binary_path)?;
     let wav_path = write_temp_wav(wav)?;
     let timeout = local_timeout(wav);
@@ -376,9 +446,120 @@ pub async fn transcribe_local(
             )
             .await
         }
+        LocalEngine::TinyAsr => {
+            unreachable!("TinyASR is transcribed in-process before binary resolution")
+        }
     };
     std::fs::remove_file(&wav_path).log_err();
     result
+}
+
+fn transcribe_tinyasr(
+    model_path: &Path,
+    vad_path: &Path,
+    requested_language: Option<&str>,
+    threads: Option<usize>,
+    prompt_context: Option<&str>,
+    pcm: &[f32],
+) -> Result<String> {
+    let mut models = tinyasr::Models::load_file(model_path, vad_path).map_err(|error| {
+        anyhow!(
+            "could not load TinyASR model {}: {error}",
+            model_path.display()
+        )
+    })?;
+    models.set_threads(threads.unwrap_or_else(default_threads).max(1));
+
+    let available = models.langs();
+    let language = select_tinyasr_language(
+        requested_language,
+        &available,
+        model_path.parent(),
+        vad_path,
+        pcm,
+    );
+    let mut transcription = tinyasr::Transcription::new(&models, &language, tinyasr::DEFAULT_BEAM)
+        .map_err(|error| anyhow!("could not start TinyASR transcription: {error}"))?;
+    if let Some(context) = prompt_context.map(str::trim).filter(|text| !text.is_empty()) {
+        transcription.set_context(&[(context, 1.0)], tinyasr::DEFAULT_CONTEXT_SCORE);
+    }
+    transcription.push(pcm);
+    transcription.finish();
+
+    let mut text = String::new();
+    for piece in transcription {
+        append_tinyasr_piece(&mut text, &piece);
+    }
+    Ok(text.trim().to_string())
+}
+
+fn append_tinyasr_piece(text: &mut String, words: &[tinyasr::Word]) {
+    for word in words {
+        if !text.is_empty() && !word.join {
+            text.push(' ');
+        }
+        text.push_str(&word.text);
+    }
+}
+
+fn select_tinyasr_language(
+    requested: Option<&str>,
+    available: &[&str],
+    model_dir: Option<&Path>,
+    vad_path: &Path,
+    pcm: &[f32],
+) -> String {
+    if let Some(requested) = requested
+        .map(str::trim)
+        .filter(|code| !code.is_empty() && !code.eq_ignore_ascii_case("auto"))
+    {
+        if let Some(matched) = available
+            .iter()
+            .find(|code| tinyasr_language_matches(code, requested))
+        {
+            return (*matched).to_string();
+        }
+        log::warn!(
+            "voice input: language {requested:?} is not supported by this TinyASR model ({available:?}); detecting it instead"
+        );
+    }
+
+    let fallback = available
+        .first()
+        .map(|code| (*code).to_string())
+        .unwrap_or_else(|| "en".to_string());
+    let Some(directory) = model_dir else {
+        return fallback;
+    };
+    let lid_path = directory.join(catalog::ungzipped_name(catalog::TINYASR_LID_FILE));
+    if !lid_path.is_file() {
+        return fallback;
+    }
+    let mut lid = match tinyasr::lid::Model::from_file(&lid_path) {
+        Ok(model) => model,
+        Err(error) => {
+            log::warn!("voice input: could not load TinyASR language ID model: {error}");
+            return fallback;
+        }
+    };
+    if let Ok(vad_bytes) = std::fs::read(vad_path) {
+        if let Err(error) = lid.set_vad(&vad_bytes) {
+            log::warn!("voice input: could not give TinyASR language ID the VAD model: {error}");
+        }
+    }
+    lid.detect(pcm, available)
+        .map(|(code, _)| code)
+        .unwrap_or(fallback)
+}
+
+fn tinyasr_language_matches(model_code: &str, requested: &str) -> bool {
+    let model_code = model_code.trim().to_ascii_lowercase().replace('_', "-");
+    let requested = requested.trim().to_ascii_lowercase().replace('_', "-");
+    if model_code == requested {
+        return true;
+    }
+    let model_base = model_code.split('-').next().unwrap_or(&model_code);
+    model_base == requested
 }
 
 /// Ceiling for one engine invocation.
@@ -433,6 +614,7 @@ fn catalog_engine(engine: VoiceInputLocalEngine) -> Result<LocalEngine> {
     match engine {
         VoiceInputLocalEngine::WhisperCpp => Ok(LocalEngine::WhisperCpp),
         VoiceInputLocalEngine::SherpaOnnx => Ok(LocalEngine::SherpaOnnx),
+        VoiceInputLocalEngine::TinyAsr => Ok(LocalEngine::TinyAsr),
         VoiceInputLocalEngine::Server => anyhow::bail!(
             "the `server` local engine transcribes over HTTP; use the cloud request path instead of `transcribe_local`"
         ),
@@ -907,5 +1089,51 @@ mod tests {
     #[test]
     fn falls_back_to_plain_sherpa_output() {
         assert_eq!(parse_sherpa_output("just text"), "just text");
+    }
+
+    #[test]
+    fn tinyasr_pieces_join_words_and_respect_join_flags() {
+        let word = |text: &str, join: bool| tinyasr::Word {
+            text: text.to_string(),
+            start: 0.0,
+            end: 0.0,
+            join,
+        };
+        let mut text = String::new();
+        append_tinyasr_piece(&mut text, &[word("Hello", false), word("world", false)]);
+        append_tinyasr_piece(&mut text, &[word(".", true), word("Next", false)]);
+        assert_eq!(text, "Hello world. Next");
+    }
+
+    #[test]
+    fn tinyasr_language_matches_base_and_variants() {
+        assert!(tinyasr_language_matches("ru", "ru"));
+        assert!(tinyasr_language_matches("ru", "RU"));
+        assert!(tinyasr_language_matches("uz-Latn", "uz"));
+        assert!(tinyasr_language_matches("uz-Latn", "uz_latn"));
+        assert!(!tinyasr_language_matches("en-ru-uk", "de"));
+    }
+
+    #[test]
+    fn inflates_gzip_files() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "voice-input-inflate-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let source = dir.join("data.bin.gz");
+        let destination = dir.join("data.bin");
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"tinyasr payload").expect("write payload");
+        let compressed = encoder.finish().expect("finish gzip");
+        std::fs::write(&source, compressed).expect("write gzip file");
+
+        inflate_gzip_file(&source, &destination).expect("inflate gzip");
+        let inflated = std::fs::read(&destination).expect("read inflated file");
+        std::fs::remove_dir_all(&dir).expect("clean temp dir");
+        assert_eq!(inflated, b"tinyasr payload");
     }
 }

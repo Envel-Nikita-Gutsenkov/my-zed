@@ -16,6 +16,7 @@ doctest = false
 anyhow.workspace = true
 audio.workspace = true
 cpal.workspace = true
+flate2 = "1.1.8"
 futures.workspace = true
 gpui.workspace = true
 http_client.workspace = true
@@ -26,4 +27,5 @@ serde_json.workspace = true
 settings.workspace = true
 settings_content.workspace = true
 smol.workspace = true
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
 util.workspace = true

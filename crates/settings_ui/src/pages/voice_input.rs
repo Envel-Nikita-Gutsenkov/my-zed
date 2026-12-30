@@ -15,9 +15,9 @@ use ui::{
 };
 use util::ResultExt as _;
 use voice_input::{
-    CLOUD_PRESETS, LOCAL_MODELS, LocalModelDef, ModelDownload, ModelDownloadStatus,
-    VoiceInputEngine, VoiceInputSettings, model_download_status, whisper_binary_ready,
-    whisper_install_status,
+    CLOUD_PRESETS, LOCAL_MODELS, LocalEngine, LocalModelDef, ModelDownload, ModelDownloadStatus,
+    VoiceInputEngine, VoiceInputSettings, language_name, local_model, model_download_status,
+    whisper_binary_ready, whisper_install_status,
 };
 
 use crate::components::SettingsSectionHeader;
@@ -109,6 +109,9 @@ pub(crate) fn render_voice_input_page(
         .child(cloud_section(&settings, engine, cx))
         .child(Divider::horizontal())
         .child(local_section(&settings, &models_dir, engine, cx))
+        .when_some(language_section(&settings), |this, section| {
+            this.child(Divider::horizontal()).child(section)
+        })
         .into_any_element()
 }
 
@@ -419,6 +422,8 @@ fn local_section(
     cx: &mut App,
 ) -> AnyElement {
     let selected_model = settings.local().model().to_string();
+    let selected_is_tinyasr = local_model(&selected_model)
+        .is_some_and(|model| model.engine == LocalEngine::TinyAsr);
     let dimmed = engine != VoiceInputEngine::Local;
 
     let rows = LOCAL_MODELS
@@ -446,8 +451,126 @@ fn local_section(
             .size(LabelSize::Small)
             .color(Color::Muted),
         )
-        .child(render_engine_row(engine, cx))
+        .child(if selected_is_tinyasr {
+            render_inprocess_engine_row(cx)
+        } else {
+            render_engine_row(engine, cx)
+        })
         .children(rows)
+        .into_any_element()
+}
+
+/// Shown in place of the whisper.cpp binary row when an in-process model is selected.
+fn render_inprocess_engine_row(cx: &App) -> AnyElement {
+    v_flex()
+        .w_full()
+        .px_3()
+        .py_2()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().colors().border_variant)
+        .child(Label::new("Speech engine (TinyASR, in-process)").size(LabelSize::Default))
+        .child(
+            Label::new(
+                "Built into the app, so no separate binary is needed. Download a language pack \
+                 below and pick the dictation language after it finishes.",
+            )
+            .size(LabelSize::XSmall)
+            .color(Color::Muted),
+        )
+        .into_any_element()
+}
+
+/// Language picker for the selected model's language packs.
+///
+/// Returns `None` when the selected model has no language list (for example
+/// whisper.cpp, which auto-detects on its own).
+fn language_section(
+    settings: &voice_input::VoiceInputSettingsContent,
+) -> Option<AnyElement> {
+    let selected_model = settings.local().model();
+    let model = local_model(selected_model)?;
+    if model.languages.is_empty() {
+        return None;
+    }
+
+    let configured = settings.language().map(str::to_string);
+    let auto_selected = configured.is_none();
+
+    let mut buttons = h_flex().flex_wrap().gap_2().child(language_button(
+        "voice-input-language-auto",
+        "Auto-detect".to_string(),
+        auto_selected,
+        None,
+    ));
+
+    for &code in model.languages {
+        let selected = configured
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(code));
+        let label = match language_name(code) {
+            Some(name) => format!("{name} ({code})"),
+            None => code.to_string(),
+        };
+        buttons = buttons.child(language_button(
+            SharedString::from(format!("voice-input-language-{code}")),
+            label,
+            selected,
+            Some(code),
+        ));
+    }
+
+    Some(
+        v_flex()
+            .gap_2()
+            .child(SettingsSectionHeader::new("Dictation Language"))
+            .child(
+                Label::new(format!(
+                    "Language recognised by {}. Pick Auto-detect to choose among the model's \
+                     languages with the bundled language-ID model.",
+                    model.name
+                ))
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            )
+            .child(buttons)
+            .into_any_element(),
+    )
+}
+
+fn language_button(
+    id: impl Into<SharedString>,
+    label: String,
+    selected: bool,
+    code: Option<&'static str>,
+) -> AnyElement {
+    Button::new(id, label)
+        .style(if selected {
+            ButtonStyle::Filled
+        } else {
+            ButtonStyle::Outlined
+        })
+        .label_size(LabelSize::Small)
+        .on_click(move |_, window, cx| {
+            update_settings_file(
+                SettingsUiFile::User,
+                Some("voice_input.language"),
+                window,
+                cx,
+                move |content, _| {
+                    content
+                        .voice_input
+                        .get_or_insert_default()
+                        .language = Some(match code {
+                        Some(code) => code.to_string(),
+                        None => "auto".to_string(),
+                    });
+                },
+            )
+            .log_err();
+            notify_settings(window, cx);
+        })
         .into_any_element()
 }
 
@@ -657,7 +780,25 @@ fn render_model_row(
                     Label::new(model.approx_size)
                         .size(LabelSize::XSmall)
                         .color(Color::Muted),
-                ),
+                )
+                .when(!model.languages.is_empty(), |this| {
+                    this.child(
+                        Label::new(format!(
+                            "Languages: {}",
+                            model
+                                .languages
+                                .iter()
+                                .map(|code| match language_name(code) {
+                                    Some(name) => format!("{name} ({code})"),
+                                    None => (*code).to_string(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ))
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                    )
+                }),
         )
         .child(controls);
 

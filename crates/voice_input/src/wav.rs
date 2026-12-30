@@ -73,6 +73,43 @@ pub fn encode_wav(pcm: &[f32], sample_rate: u32) -> Vec<u8> {
     wav
 }
 
+/// Decodes 16-bit mono PCM WAV data into f32 samples in `[-1.0, 1.0]`.
+///
+/// Scans RIFF chunks instead of assuming the canonical 44-byte header so
+/// audio from tools that add metadata chunks still decodes correctly.
+pub fn decode_pcm(wav: &[u8]) -> Vec<f32> {
+    wav_data(wav)
+        .chunks_exact(2)
+        .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32768.0)
+        .collect()
+}
+
+fn wav_data(wav: &[u8]) -> &[u8] {
+    let has_riff = wav.len() >= 12 && &wav[0..4] == b"RIFF" && &wav[8..12] == b"WAVE";
+    if has_riff {
+        let mut offset = 12usize;
+        while offset.saturating_add(8) <= wav.len() {
+            let chunk_id = &wav[offset..offset + 4];
+            let size_bytes = &wav[offset + 4..offset + 8];
+            let chunk_size = u32::from_le_bytes([
+                size_bytes[0],
+                size_bytes[1],
+                size_bytes[2],
+                size_bytes[3],
+            ]) as usize;
+            let data_start = offset + 8;
+            let data_end = data_start.saturating_add(chunk_size).min(wav.len());
+            if chunk_id == b"data" {
+                return &wav[data_start..data_end];
+            }
+            offset = data_start
+                .saturating_add(chunk_size)
+                .saturating_add(chunk_size & 1);
+        }
+    }
+    wav.get(44..).unwrap_or_default()
+}
+
 /// Duration of a 16 kHz mono 16-bit PCM WAV file produced by [`encode_wav`].
 ///
 /// Used for dictation throughput stats, where the audio length is the work
@@ -424,6 +461,20 @@ mod tests {
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(&wav[36..40], b"data");
         assert_eq!(wav.len(), 44 + 6);
+    }
+
+    #[test]
+    fn decode_pcm_round_trips_encoded_audio() {
+        let samples = [0.0_f32, 0.5, -0.5, 1.0, -1.0];
+        let wav = encode_wav(&samples, TARGET_SAMPLE_RATE);
+        let decoded = decode_pcm(&wav);
+        assert_eq!(decoded.len(), samples.len());
+        for (original, round_tripped) in samples.iter().zip(&decoded) {
+            assert!(
+                (original - round_tripped).abs() < 0.001,
+                "{original} != {round_tripped}"
+            );
+        }
     }
 
     fn loud_signal(len: usize) -> Vec<f32> {

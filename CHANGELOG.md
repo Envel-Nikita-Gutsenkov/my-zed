@@ -74,6 +74,13 @@ upstream Zed. It is not a chronological log: the fork ships as a single version.
 
 ### Voice input
 
+- TinyASR is now the default local speech-recognition engine and `tinyasr-en-ru-uk`
+  the default model, covering Russian, English and Ukrainian. It runs in-process,
+  so local dictation no longer needs the whisper.cpp binary, and the models are
+  downloaded directly from Hugging Face. The settings page lists all 38 TinyASR
+  language packs for download and adds a dictation-language picker; when the
+  language is left on automatic, TinyASR detects it with its bundled language-ID
+  model.
 - Local whisper-server models are prewarmed when recording starts, moving model
   loading out of the first live chunk's latency. If the whisper-server request
   fails, transcription falls back to a one-shot `whisper-cli` run and surfaces

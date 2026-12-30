@@ -205,8 +205,11 @@ Configure it from the **Supervisor & External Delegation** settings page
   (old builds' recordings are cleaned up). The microphone row shows recording
   and transcribing state with a Discard action; the microphone menu tracks audio
   dictated, wall time and realtime factor, and offers **Test Model** against
-  bundled clips with speed and word-error rate. The default local model is
-  `whisper-base`, and optional transcript cleanup uses your inline assistant
+  bundled clips with speed and word-error rate. The default local engine is
+  in-process TinyASR with the `tinyasr-en-ru-uk` model (Russian, English and
+  Ukrainian, no whisper.cpp binary required); other language packs can be
+  downloaded from Settings, with a dictation-language picker and automatic
+  language detection. Optional transcript cleanup uses your inline assistant
   model. Settings live under `voice_input`.
 - **Token usage window** with per-row breakdowns (requests, cache hit %, saved
   tokens), DeepSeek's `prompt_cache_hit_tokens`, a refresh button with an anomaly

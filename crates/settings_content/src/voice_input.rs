@@ -21,7 +21,7 @@ pub const DEFAULT_CLOUD_TIMEOUT_SECS: u64 = 60;
 /// Extra attempts after the first failed cloud transcription request.
 pub const DEFAULT_CLOUD_RETRIES: u32 = 1;
 /// Default local model identifier (must match a built-in catalog entry).
-pub const DEFAULT_LOCAL_MODEL: &str = "whisper-base";
+pub const DEFAULT_LOCAL_MODEL: &str = "tinyasr-en-ru-uk";
 
 /// Settings for dictating prompts into the agent panel with the microphone.
 ///
@@ -44,7 +44,9 @@ pub struct VoiceInputSettingsContent {
     /// Default: local
     pub engine: Option<VoiceInputEngine>,
     /// Language hint passed to the backend, as an ISO-639-1 code such as `en`
-    /// or `ru`. When unset the backend auto-detects the language.
+    /// or `ru`. When unset the backend auto-detects the language; TinyASR uses
+    /// its bundled language-ID model to pick among the selected model's
+    /// languages.
     ///
     /// Default: auto-detect
     pub language: Option<String>,
@@ -367,12 +369,12 @@ pub enum VoiceInputRouting {
 pub struct VoiceInputLocalSettingsContent {
     /// How local models are executed.
     ///
-    /// Default: whisper_cpp
+    /// Default: tiny_asr
     pub engine: Option<VoiceInputLocalEngine>,
     /// Which model to run. Built-in ids are listed by the microphone menu; any
     /// other value is passed to the engine unchanged.
     ///
-    /// Default: whisper-base
+    /// Default: tinyasr-en-ru-uk
     pub model: Option<String>,
     /// Path to an existing model file or directory. When set it is used as-is,
     /// bypassing the built-in catalog and its download step, so any compatible
@@ -388,9 +390,10 @@ pub struct VoiceInputLocalSettingsContent {
     ///
     /// Default: false
     pub auto_download: Option<bool>,
-    /// Path to the engine executable. When unset the engine is looked up on
-    /// `PATH` (`whisper-cli`, `whisper.cpp`, `main` for whisper.cpp;
-    /// `sherpa-onnx-offline` for sherpa-onnx).
+    /// Path to the engine executable. Only used by the command-line engines
+    /// (`whisper_cpp`, `sherpa_onnx`); TinyASR runs in-process. When unset the
+    /// engine is looked up on `PATH` (`whisper-cli`, `whisper.cpp`, `main` for
+    /// whisper.cpp; `sherpa-onnx-offline` for sherpa-onnx).
     pub binary_path: Option<String>,
     /// Number of threads the engine may use. When unset the engine default is
     /// used.
@@ -463,8 +466,11 @@ impl VoiceInputLocalSettingsContent {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceInputLocalEngine {
-    /// The `whisper.cpp` command line tool with a `ggml-*.bin` model.
+    /// The lightweight in-process `tinyasr` recognizer. Needs no external
+    /// binary; downloads a small `.tzf` model per language pack.
     #[default]
+    TinyAsr,
+    /// The `whisper.cpp` command line tool with a `ggml-*.bin` model.
     WhisperCpp,
     /// The `sherpa-onnx-offline` command line tool, used for NVIDIA Parakeet
     /// and other NeMo transducer models.
@@ -505,7 +511,7 @@ mod tests {
         assert_eq!(content.cloud().retries(), DEFAULT_CLOUD_RETRIES);
         assert_eq!(content.cloud().provider_sort(), "price");
         assert!(content.cloud().allow_fallbacks());
-        assert_eq!(content.local().engine(), VoiceInputLocalEngine::WhisperCpp);
+        assert_eq!(content.local().engine(), VoiceInputLocalEngine::TinyAsr);
         assert_eq!(content.local().model(), DEFAULT_LOCAL_MODEL);
         assert_eq!(content.local().auto_download(), false);
         assert!(content.local().extra_args().is_empty());
@@ -604,9 +610,16 @@ mod tests {
             local.binary_path(),
             Some("/usr/local/bin/sherpa-onnx-offline")
         );
-        assert_eq!(local.threads(), Some(8));
+        assert_eq!(content.local().threads(), Some(8));
         assert_eq!(local.extra_args(), ["--foo".to_string(), "bar".to_string()]);
         assert_eq!(local.endpoint(), Some("http://127.0.0.1:8000/v1"));
+    }
+
+    #[test]
+    fn tiny_asr_engine_parses_from_settings() {
+        let content = parse(r#"{ "local": { "engine": "tiny_asr", "model": "tinyasr-en-ru-uk" } }"#);
+        assert_eq!(content.local().engine(), VoiceInputLocalEngine::TinyAsr);
+        assert_eq!(content.local().model(), "tinyasr-en-ru-uk");
     }
 
     #[test]
