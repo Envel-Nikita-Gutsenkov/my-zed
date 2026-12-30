@@ -94,7 +94,10 @@ impl ProcessMemoryCache {
         if cache_expired {
             let refresh_kind = RefreshKind::nothing()
                 .with_processes(ProcessRefreshKind::nothing().without_tasks().with_memory());
-            self.system.refresh_specifics(refresh_kind);
+            // Rebuild the process table instead of refreshing it in place so
+            // per-process /proc descriptors from dead or unrelated processes are
+            // released rather than retained for the lifetime of the editor.
+            self.system = System::new_with_specifics(refresh_kind);
             self.memory_usage.clear();
             self.last_refresh = Some(Instant::now());
         }

@@ -893,6 +893,9 @@ const TASK_TERMINAL_SCROLLBACK_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 /// final output is already cached on the thread, so retaining the full task
 /// budget for every finished tool call pins tens of megabytes per command.
 const FINISHED_TASK_SCROLLBACK_BYTE_BUDGET: usize = 512 * 1024;
+/// Older agent terminals keep much less scrollback so that the hundreds or
+/// thousands of tool calls in a long thread do not each pin hundreds of KiB.
+const INACTIVE_TASK_SCROLLBACK_BYTE_BUDGET: usize = 32 * 1024;
 
 const TASK_OUTPUT_CAPTURE_BYTE_LIMIT: usize = 256 * 1024;
 /// The tail of a task terminal's output is read from the grid lazily; keeping it
@@ -2344,6 +2347,28 @@ impl Terminal {
         }
         // Alacritty keeps up to ~1000 extra rows in its raw-row cache unless the
         // grid is truncated explicitly.
+        shrink_to_used(&mut term);
+    }
+
+    /// Shrinks a terminal that has not been the most recently active one to a
+    /// minimal scrollback budget. The full task budget is only needed while a
+    /// command is producing output; older tool calls keep their cached output
+    /// on the thread and only need enough grid history to render a small preview.
+    pub fn shrink_inactive_scrollback(&mut self) {
+        self.captured_head = None;
+        let budget = self.scrollback_byte_budget();
+        let configured_lines = self.configured_scrollback_lines;
+        let mut term = self.term.lock_unfair();
+        let columns = columns(&term);
+        let max_limit = Self::scrollback_line_limit_for(configured_lines, columns, budget);
+        let target = Self::scrollback_line_limit_for(
+            configured_lines,
+            columns,
+            Some(INACTIVE_TASK_SCROLLBACK_BYTE_BUDGET),
+        );
+        if history_size(&term) > target {
+            shrink_history(&mut term, target, max_limit);
+        }
         shrink_to_used(&mut term);
     }
 

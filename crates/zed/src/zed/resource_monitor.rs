@@ -185,14 +185,7 @@ impl ResourceMonitor {
         let interval = Duration::from_secs(settings.sample_interval_secs);
         let mut system = System::new_with_specifics(
             RefreshKind::nothing()
-                .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
-                .with_processes(
-                    ProcessRefreshKind::nothing()
-                        .with_cpu()
-                        .with_memory()
-                        .without_tasks()
-                        .with_exe(UpdateKind::Never),
-                ),
+                .with_cpu(CpuRefreshKind::nothing().with_cpu_usage()),
         );
         // Discard the first sample: CPU usage needs two refreshes separated by
         // one interval to become meaningful.
@@ -231,14 +224,21 @@ impl ResourceMonitor {
 }
 
 fn collect_sample(system: &mut System) -> ResourceSample {
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cpu()
-            .with_memory()
-            .without_tasks()
-            .with_exe(UpdateKind::Never),
+    let refresh_kind = ProcessRefreshKind::nothing()
+        .with_cpu()
+        .with_memory()
+        .without_tasks()
+        .with_exe(UpdateKind::Never);
+
+    // Discover the process tree with a throwaway table so the persistent
+    // `System` only retains descriptors for this application's own tree
+    // instead of every process on the machine for every workspace monitor.
+    let process_table = System::new_with_specifics(
+        RefreshKind::nothing().with_processes(
+            ProcessRefreshKind::nothing()
+                .without_tasks()
+                .with_exe(UpdateKind::Never),
+        ),
     );
 
     let Some(current_pid) = sysinfo::get_current_pid().ok() else {
@@ -250,13 +250,16 @@ fn collect_sample(system: &mut System) -> ResourceSample {
     // servers and terminals) so the numbers reflect the whole application.
     while index < pids.len() {
         let parent = pids[index];
-        for (pid, process) in system.processes() {
+        for (pid, process) in process_table.processes() {
             if process.parent() == Some(parent) && !pids.contains(pid) {
                 pids.push(*pid);
             }
         }
         index += 1;
     }
+    drop(process_table);
+
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, refresh_kind);
 
     let mut total_cpu: f32 = 0.0;
     let mut total_memory: u64 = 0;

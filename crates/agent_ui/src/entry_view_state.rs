@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::Arc};
+use std::{collections::VecDeque, ops::Range, sync::Arc};
 
 use acp_thread::{AcpThread, AgentThreadEntry, AssistantMessageChunk, ToolCall};
 use agent::ThreadStore;
@@ -24,6 +24,11 @@ use ui::{Context, TextSize};
 use workspace::Workspace;
 
 use crate::message_editor::{MessageEditor, MessageEditorEvent, SharedSessionCapabilities};
+
+/// Maximum number of tool calls whose diff and terminal views stay materialized
+/// at once. Older expanded cards drop their views while keeping their expansion
+/// state, and recreate them on demand.
+const MAX_EXPANDED_TOOL_CALLS: usize = 8;
 
 /// Top padding, in rems, inside agent terminals. The tool card adds it to the
 /// scrollable terminal's height so the number of visible rows doesn't change.
@@ -65,6 +70,7 @@ pub struct EntryViewState {
     user_toggled_thinking_blocks: HashSet<(usize, usize)>,
     expanded_compactions: HashSet<usize>,
     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
+    expanded_tool_call_order: VecDeque<acp_v2::ToolCallId>,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
 }
@@ -89,6 +95,7 @@ impl EntryViewState {
             user_toggled_thinking_blocks: HashSet::default(),
             expanded_compactions: HashSet::default(),
             expanded_tool_calls: HashSet::default(),
+            expanded_tool_call_order: VecDeque::new(),
             expanded_session_message_cards: HashSet::default(),
         }
     }
@@ -102,16 +109,64 @@ impl EntryViewState {
     }
 
     pub(crate) fn expand_tool_call(&mut self, tool_call_id: acp_v2::ToolCallId) {
-        self.expanded_tool_calls.insert(tool_call_id);
+        self.expanded_tool_calls.insert(tool_call_id.clone());
+        self.expanded_tool_call_order
+            .retain(|existing| existing != &tool_call_id);
+        self.expanded_tool_call_order
+            .push_back(tool_call_id.clone());
+        while self.expanded_tool_call_order.len() > MAX_EXPANDED_TOOL_CALLS {
+            let Some(oldest) = self.expanded_tool_call_order.pop_front() else {
+                break;
+            };
+            if oldest != tool_call_id {
+                self.expanded_tool_calls.remove(&oldest);
+            }
+        }
     }
 
     pub(crate) fn collapse_tool_call(&mut self, tool_call_id: &acp_v2::ToolCallId) {
         self.expanded_tool_calls.remove(tool_call_id);
+        self.expanded_tool_call_order
+            .retain(|existing| existing != tool_call_id);
     }
 
     pub(crate) fn toggle_tool_call_expansion(&mut self, tool_call_id: &acp_v2::ToolCallId) {
-        if !self.expanded_tool_calls.remove(tool_call_id) {
-            self.expanded_tool_calls.insert(tool_call_id.clone());
+        if self.expanded_tool_calls.remove(tool_call_id) {
+            self.expanded_tool_call_order
+                .retain(|existing| existing != tool_call_id);
+        } else {
+            self.expand_tool_call(tool_call_id.clone());
+        }
+    }
+
+    /// Drops materialized diff and terminal views for tool calls that are no
+    /// longer visible. Their ids are remembered so restoring a view later does
+    /// not re-emit expansion events or build duplicate subscriptions.
+    pub(crate) fn prune_collapsed_tool_call_views(&mut self, thread: &Entity<AcpThread>, cx: &App) {
+        let thread_entries = thread.read(cx).entries();
+        let mut to_prune = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            let Entry::ToolCall(tool_call_entry) = entry else {
+                continue;
+            };
+            if tool_call_entry.content.is_empty() {
+                continue;
+            }
+            let Some(AgentThreadEntry::ToolCall(tool_call)) = thread_entries.get(index) else {
+                continue;
+            };
+            if !self.is_tool_call_content_visible(tool_call) {
+                to_prune.push(index);
+            }
+        }
+        for index in to_prune {
+            let Some(Entry::ToolCall(tool_call_entry)) = self.entries.get_mut(index) else {
+                continue;
+            };
+            tool_call_entry
+                .restored_view_ids
+                .extend(tool_call_entry.content.keys().copied());
+            tool_call_entry.content.clear();
         }
     }
 
@@ -301,10 +356,6 @@ impl EntryViewState {
         tool_call_sync: ToolCallSync,
         cx: &mut Context<Self>,
     ) {
-        let materialize_tool_calls = matches!(
-            tool_call_sync,
-            ToolCallSync::Live | ToolCallSync::Materialize
-        );
         let run_terminal_lifecycle =
             matches!(tool_call_sync, ToolCallSync::Live | ToolCallSync::Restore);
         let Some(thread_entry) = thread.read(cx).entries().get(index) else {
@@ -382,8 +433,12 @@ impl EntryViewState {
             }
             AgentThreadEntry::ToolCall(tool_call) => {
                 let id = tool_call.id.clone();
-                let materialize_content =
-                    materialize_tool_calls || self.is_tool_call_content_visible(tool_call);
+                let materialize_content = match tool_call_sync {
+                    ToolCallSync::Materialize => true,
+                    ToolCallSync::Live | ToolCallSync::Restore => {
+                        self.is_tool_call_content_visible(tool_call)
+                    }
+                };
                 let terminals = tool_call.terminals().cloned().collect::<Vec<_>>();
                 let diffs = tool_call.diffs().cloned().collect::<Vec<_>>();
                 let patch_hunk_buffers = tool_call
@@ -541,9 +596,36 @@ impl EntryViewState {
                         }
                     }
                 } else {
-                    restored_view_ids.extend(terminals.iter().map(|terminal| terminal.entity_id()));
-                    restored_view_ids.extend(diffs.iter().map(|diff| diff.entity_id()));
-                    restored_view_ids.extend(patch_hunk_ids.iter().copied());
+                    for terminal in &terminals {
+                        let terminal_id = terminal.entity_id();
+                        let was_restored = restored_view_ids.insert(terminal_id);
+                        if emit_new_view_events && !was_restored {
+                            cx.emit(EntryViewEvent {
+                                entry_index: index,
+                                view_event: ViewEvent::NewTerminal(id.clone()),
+                            });
+                        }
+                    }
+                    for diff in &diffs {
+                        let diff_id = diff.entity_id();
+                        let was_restored = restored_view_ids.insert(diff_id);
+                        if emit_new_view_events && !was_restored {
+                            cx.emit(EntryViewEvent {
+                                entry_index: index,
+                                view_event: ViewEvent::NewDiff(id.clone()),
+                            });
+                        }
+                    }
+                    for buffer in &patch_hunk_buffers {
+                        let buffer_id = buffer.entity_id();
+                        let was_restored = restored_view_ids.insert(buffer_id);
+                        if emit_new_view_events && !was_restored {
+                            cx.emit(EntryViewEvent {
+                                entry_index: index,
+                                view_event: ViewEvent::NewDiff(id.clone()),
+                            });
+                        }
+                    }
                 }
                 if let Some(Entry::ToolCall(entry)) = self.entries.get_mut(index) {
                     for stale_id in entry.patch_hunk_ids.difference(&patch_hunk_ids) {

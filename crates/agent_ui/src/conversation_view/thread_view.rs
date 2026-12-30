@@ -1667,8 +1667,17 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let thread = self.thread.clone();
         self.entry_view_state.update(cx, |state, cx| {
-            state.materialize_entry(entry_ix, &self.thread, window, cx);
+            state.materialize_entry(entry_ix, &thread, window, cx);
+            state.prune_collapsed_tool_call_views(&thread, cx);
+        });
+    }
+
+    fn prune_collapsed_tool_call_views(&mut self, cx: &mut Context<Self>) {
+        let thread = self.thread.clone();
+        self.entry_view_state.update(cx, |state, cx| {
+            state.prune_collapsed_tool_call_views(&thread, cx);
         });
     }
 
@@ -1684,22 +1693,41 @@ impl ThreadView {
         match &event.view_event {
             ViewEvent::NewDiff(tool_call_id) => {
                 if AgentSettings::get_global(cx).expand_edit_card {
-                    self.entry_view_state.update(cx, |state, _cx| {
-                        state.expand_tool_call(tool_call_id.clone());
+                    let expanded = self.entry_view_state.update(cx, |state, _cx| {
+                        if state.is_tool_call_expanded(tool_call_id) {
+                            false
+                        } else {
+                            state.expand_tool_call(tool_call_id.clone());
+                            true
+                        }
                     });
+                    if expanded {
+                        self.materialize_tool_call_views(event.entry_index, window, cx);
+                    }
                 }
+                self.prune_collapsed_tool_call_views(cx);
             }
             ViewEvent::NewTerminal(tool_call_id) => {
                 if AgentSettings::get_global(cx).expand_terminal_card {
-                    self.entry_view_state.update(cx, |state, _cx| {
-                        state.expand_tool_call(tool_call_id.clone());
+                    let expanded = self.entry_view_state.update(cx, |state, _cx| {
+                        if state.is_tool_call_expanded(tool_call_id) {
+                            false
+                        } else {
+                            state.expand_tool_call(tool_call_id.clone());
+                            true
+                        }
                     });
+                    if expanded {
+                        self.materialize_tool_call_views(event.entry_index, window, cx);
+                    }
                 }
+                self.prune_collapsed_tool_call_views(cx);
             }
             ViewEvent::TerminalMovedToBackground(tool_call_id) => {
                 self.entry_view_state.update(cx, |state, _cx| {
                     state.collapse_tool_call(tool_call_id);
                 });
+                self.prune_collapsed_tool_call_views(cx);
             }
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::Focus) => {
                 if self.can_edit_user_message(event.entry_index, cx) {
@@ -11307,6 +11335,7 @@ impl ThreadView {
                                                 this.entry_view_state.update(cx, |state, _cx| {
                                                     state.collapse_tool_call(&tool_call_id);
                                                 });
+                                                this.prune_collapsed_tool_call_views(cx);
                                                 this.refresh_thread_search(window, cx);
                                                 cx.notify();
                                             }
@@ -14368,6 +14397,7 @@ impl ThreadView {
             SubagentCardId::ToolCall(id) => state.toggle_tool_call_expansion(id),
             SubagentCardId::SessionMessage(id) => state.toggle_session_message_card_expansion(id),
         });
+        self.prune_collapsed_tool_call_views(cx);
         self.is_subagent_card_expanded(card_id, cx)
     }
 

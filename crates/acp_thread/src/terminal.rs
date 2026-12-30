@@ -1023,6 +1023,14 @@ impl Terminal {
         &self.terminal
     }
 
+    /// Shrinks the renderer grid for a terminal that is no longer among the most
+    /// recently active ones.
+    pub fn shrink_inactive_scrollback(&mut self, cx: &mut App) {
+        self.terminal.update(cx, |terminal, _| {
+            terminal.shrink_inactive_scrollback();
+        });
+    }
+
     pub fn to_markdown(&self, cx: &App) -> String {
         format!(
             "Terminal:\n```\n{}\n```\n",

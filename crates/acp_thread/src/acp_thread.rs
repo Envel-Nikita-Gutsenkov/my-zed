@@ -3861,6 +3861,11 @@ impl PendingTerminalOutput {
     }
 }
 
+/// Number of most recently active terminals that keep their full task
+/// scrollback budget. Older terminals are shrunk so long threads with
+/// thousands of tool calls do not retain tens of megabytes per command.
+const MAX_RECENT_TERMINALS: usize = 6;
+
 pub struct AcpThread {
     session_info: AgentSessionInfo,
     parent_session_id: Option<acp_v2::SessionId>,
@@ -3899,6 +3904,7 @@ pub struct AcpThread {
     _observe_prompt_capabilities: Task<anyhow::Result<()>>,
     _idle_sleep_subscriptions: Vec<Subscription>,
     terminals: HashMap<acp_v2::TerminalId, Entity<Terminal>>,
+    recent_terminal_activity: VecDeque<acp_v2::TerminalId>,
     pending_terminal_output: HashMap<acp_v2::TerminalId, PendingTerminalOutput>,
     pending_terminal_exit: HashMap<acp_v2::TerminalId, acp_v1::TerminalExitStatus>,
     had_error: bool,
@@ -4267,6 +4273,7 @@ impl AcpThread {
                 idle_sleep_event_subscription,
             ],
             terminals: HashMap::default(),
+            recent_terminal_activity: VecDeque::new(),
             pending_terminal_output: HashMap::default(),
             pending_terminal_exit: HashMap::default(),
             had_error: false,
@@ -8709,6 +8716,23 @@ impl AcpThread {
         cx.emit(AcpThreadEvent::LoadError(error));
     }
 
+    fn touch_terminal(&mut self, terminal_id: acp_v2::TerminalId, cx: &mut Context<Self>) {
+        self.recent_terminal_activity
+            .retain(|id| id != &terminal_id);
+        self.recent_terminal_activity.push_back(terminal_id);
+        while self.recent_terminal_activity.len() > MAX_RECENT_TERMINALS {
+            let Some(old_id) = self.recent_terminal_activity.pop_front() else {
+                break;
+            };
+            let Some(terminal) = self.terminals.get(&old_id).cloned() else {
+                continue;
+            };
+            terminal.update(cx, |terminal, cx| {
+                terminal.shrink_inactive_scrollback(cx);
+            });
+        }
+    }
+
     pub fn register_terminal_created(
         &mut self,
         terminal_id: acp_v2::TerminalId,
@@ -8735,6 +8759,7 @@ impl AcpThread {
             )
         });
         self.terminals.insert(terminal_id.clone(), entity.clone());
+        self.touch_terminal(terminal_id, cx);
         entity
     }
 
@@ -8754,8 +8779,10 @@ impl AcpThread {
         patch: DisplayTerminalPatch,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let terminal = self.ensure_display_terminal(terminal_id, cx);
-        terminal.update(cx, |terminal, cx| terminal.apply_display_patch(patch, cx))
+        let terminal = self.ensure_display_terminal(terminal_id.clone(), cx);
+        let result = terminal.update(cx, |terminal, cx| terminal.apply_display_patch(patch, cx));
+        self.touch_terminal(terminal_id, cx);
+        result
     }
 
     pub fn append_display_terminal_output(
@@ -8764,8 +8791,10 @@ impl AcpThread {
         data: &[u8],
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let terminal = self.ensure_display_terminal(terminal_id, cx);
-        terminal.update(cx, |terminal, cx| terminal.append_display_bytes(data, cx))
+        let terminal = self.ensure_display_terminal(terminal_id.clone(), cx);
+        let result = terminal.update(cx, |terminal, cx| terminal.append_display_bytes(data, cx));
+        self.touch_terminal(terminal_id, cx);
+        result
     }
 
     fn push_pending_terminal_output(&mut self, terminal_id: acp_v2::TerminalId, data: Vec<u8>) {
@@ -8840,6 +8869,7 @@ impl AcpThread {
         if let Some(status) = self.pending_terminal_exit.remove(&terminal_id) {
             entity.update(cx, |terminal, cx| terminal.finish_display(status, cx));
         }
+        self.touch_terminal(terminal_id, cx);
         entity
     }
 
@@ -8857,20 +8887,18 @@ impl AcpThread {
                 terminal,
             } => {
                 let terminal_id = acp_v2::TerminalId::new(terminal_id.0);
-                let entity = self
-                    .terminals
-                    .get(&terminal_id)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        self.register_display_terminal(
-                            terminal_id,
-                            Some(&label),
-                            cwd.clone(),
-                            output_byte_limit,
-                            terminal,
-                            cx,
-                        )
-                    });
+                let entity = if let Some(entity) = self.terminals.get(&terminal_id).cloned() {
+                    entity
+                } else {
+                    self.register_display_terminal(
+                        terminal_id.clone(),
+                        Some(&label),
+                        cwd.clone(),
+                        output_byte_limit,
+                        terminal,
+                        cx,
+                    )
+                };
                 // A prior reference may already have a view; keep its renderer when metadata arrives.
                 entity.update(cx, |terminal, cx| {
                     terminal.initialize_legacy_display(
@@ -8880,15 +8908,17 @@ impl AcpThread {
                         cx,
                     );
                 });
+                self.touch_terminal(terminal_id, cx);
 
                 cx.notify();
             }
             TerminalProviderEvent::Output { terminal_id, data } => {
                 let terminal_id = acp_v2::TerminalId::new(terminal_id.0);
-                if let Some(entity) = self.terminals.get(&terminal_id) {
+                if let Some(entity) = self.terminals.get(&terminal_id).cloned() {
                     entity.update(cx, |term, cx| {
                         term.write_display_output(&data, cx);
                     });
+                    self.touch_terminal(terminal_id, cx);
                 } else {
                     self.push_pending_terminal_output(terminal_id, data);
                 }
